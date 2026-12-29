@@ -314,7 +314,7 @@ fn a_paragraph_has_a_menu_and_a_cross() {
 fn a_piece_saves_to_a_file_and_opens_again() {
     let dir = folder();
     std::fs::create_dir_all(&dir).unwrap();
-    let file = dir.join("City essay.clack");
+    let file = dir.join("City essay.clck");
     let (mut h, store) = with(fan());
     settle(&mut h);
     h.get_by_label("Click paragraph 1").click();
@@ -336,9 +336,9 @@ fn a_piece_saves_to_a_file_and_opens_again() {
     assert_eq!(other.state().store.list().len(), 2);
     assert_eq!(std::fs::read(&file).unwrap(), bytes);
     // Something else entirely changes nothing.
-    std::fs::write(dir.join("bad.clack"), "{ nope").unwrap();
+    std::fs::write(dir.join("bad.clck"), "{ nope").unwrap();
     let ctx = h.ctx.clone();
-    h.state_mut().open_copy(&ctx, &dir.join("bad.clack"));
+    h.state_mut().open_copy(&ctx, &dir.join("bad.clck"));
     h.run_steps(3);
     h.get_by_label("That isn't a Clack file, or it's damaged");
     assert_eq!((h.state().doc.clone(), store.list().len()), (saved, 1));
@@ -402,6 +402,44 @@ fn left_drag_selects_and_right_drag_pans() {
         h.state_mut().canvas.pan = pan;
         h.run_steps(2);
     }
+}
+
+#[test]
+fn find_goes_through_cards_and_paragraphs() {
+    let mut d = fan();
+    // Far off the edge, and clicked together.
+    d.import("Miles away. The last quiet place.", [4000.0, 900.0], 6);
+    let far = d.groups().last().unwrap().clone();
+    d.click(&far);
+    let (mut h, _) = with(d);
+    settle(&mut h);
+    let before = h.state().doc.clone();
+    key(&mut h, Modifiers::COMMAND, Key::F);
+    settle(&mut h);
+    typed(&mut h, "QUIET");
+    settle(&mut h);
+    h.get_by_label("1 of 2");
+    shot(&mut h, "find");
+    let view = h.state().canvas.rect;
+    assert!(view.contains_rect(h.state().canvas.card_rect(&h.state().doc, 1)));
+    key(&mut h, Modifiers::NONE, Key::Enter);
+    settle(&mut h);
+    h.get_by_label("2 of 2");
+    shot(&mut h, "find-paragraph");
+    let hit = h.state().sentence_rects[&9];
+    assert!(hit.center().distance(view.center()) < 40.0, "{hit:?}");
+    // Round to the start, back again, and keep typing without clicking.
+    key(&mut h, Modifiers::NONE, Key::Enter);
+    h.get_by_label("1 of 2");
+    key(&mut h, Modifiers::SHIFT, Key::Enter);
+    h.get_by_label("2 of 2");
+    typed(&mut h, " zebra");
+    h.get_by_label("No matches");
+    key(&mut h, Modifiers::NONE, Key::Enter);
+    key(&mut h, Modifiers::NONE, Key::Escape);
+    settle(&mut h);
+    assert!(!h.state().finding() && h.state().found(1).is_empty());
+    assert_eq!(h.state().doc, before);
 }
 
 #[test]

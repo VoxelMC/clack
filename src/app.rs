@@ -13,6 +13,7 @@ use egui::{
     Align2, Color32, Context, Key, KeyboardShortcut, Modifiers, Rect, Sense, Stroke, StrokeKind, Ui, Vec2, vec2,
 };
 use std::collections::{BTreeSet, HashMap};
+use std::ops::Range;
 use std::rc::Rc;
 use std::sync::mpsc;
 use std::time::Duration;
@@ -50,7 +51,22 @@ pub struct App {
     show_shelf: bool,
     show_look: bool,
     show_help: bool,
+    find: Find,
     pieces: Vec<(String, String)>,
+}
+
+#[derive(Default)]
+struct Find {
+    open: bool,
+    words: String,
+    current: usize,
+    /// Take the keyboard when next drawn.
+    focus: bool,
+    matches: Vec<(Id, Range<usize>)>,
+    /// The same, by sentence, with the current one flagged.
+    lit: HashMap<Id, Vec<(Range<usize>, bool)>>,
+    /// The document revision these are for.
+    rev: Option<u64>,
 }
 
 /// Something on its way to a new place on the canvas.
@@ -166,6 +182,7 @@ impl App {
             show_shelf: false,
             show_look: false,
             show_help: false,
+            find: Find::default(),
             doc,
             name,
             store,
@@ -345,6 +362,118 @@ impl App {
         }
     }
 
+    pub fn finding(&self) -> bool {
+        self.find.open
+    }
+
+    /// The parts of a sentence that Find has matched.
+    pub fn found(&self, id: Id) -> &[(Range<usize>, bool)] {
+        self.find.lit.get(&id).map_or(&[], Vec::as_slice)
+    }
+
+    fn open_find(&mut self) {
+        note("Find");
+        self.find.open = true;
+        self.find.focus = true;
+        self.find.rev = None;
+    }
+
+    fn close_find(&mut self) {
+        self.find.open = false;
+        self.find.matches.clear();
+        self.find.lit.clear();
+    }
+
+    /// Brings the matches up to date with the writing and the words.
+    fn refresh_find(&mut self) {
+        if !self.find.open || self.find.rev == Some(self.rev) {
+            return;
+        }
+        let f = &mut self.find;
+        f.rev = Some(self.rev);
+        f.matches = self.doc.find(&f.words);
+        f.current = f.current.min(f.matches.len().saturating_sub(1));
+        f.lit.clear();
+        for (i, (id, r)) in f.matches.iter().enumerate() {
+            f.lit.entry(*id).or_default().push((r.clone(), i == f.current));
+        }
+    }
+
+    /// Goes to a match, counting `by` from the current one and round the ends.
+    fn go_find(&mut self, by: isize) {
+        self.canvas.stop_editing(&mut self.doc);
+        self.touch();
+        self.refresh_find();
+        let n = self.find.matches.len();
+        if n == 0 {
+            return;
+        }
+        self.find.current = (self.find.current as isize + by).rem_euclid(n as isize) as usize;
+        self.find.rev = None;
+        self.refresh_find();
+        let id = self.find.matches[self.find.current].0;
+        self.review.selected = None;
+        self.canvas.seek(&self.doc, id);
+    }
+
+    fn find_bar(&mut self, ctx: &Context) {
+        let field = egui::Id::unique("find");
+        if ctx.memory(|m| m.has_focus(field)) {
+            let hit = |m, k| ctx.input_mut(|i| i.consume_key(m, k));
+            if hit(Modifiers::SHIFT, Key::Enter) {
+                self.go_find(-1);
+            } else if hit(Modifiers::NONE, Key::Enter) {
+                self.go_find(1);
+            }
+        }
+        egui::Area::new(egui::Id::unique("find bar"))
+            .order(egui::Order::Foreground)
+            .anchor(Align2::CENTER_TOP, [0.0, 58.0])
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style()).inner_margin(8).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let edit = egui::TextEdit::singleline(&mut self.find.words)
+                            .id(field)
+                            .hint_text("Find in this piece")
+                            .desired_width(210.0)
+                            .show(ui);
+                        if std::mem::take(&mut self.find.focus) {
+                            edit.response.response.request_focus();
+                            let mut s = edit.state;
+                            let end = egui::text::CCursor::new(self.find.words.chars().count());
+                            let all = egui::text::CCursorRange::two(egui::text::CCursor::new(0), end);
+                            s.cursor.set_char_range(Some(all));
+                            egui::TextEdit::store_state(ctx, field, s);
+                        }
+                        if edit.response.response.changed() {
+                            self.find.current = 0;
+                            self.find.rev = None;
+                            self.go_find(0);
+                        }
+                        let n = self.find.matches.len();
+                        let count = match n {
+                            _ if self.find.words.trim().is_empty() => String::new(),
+                            0 => "No matches".into(),
+                            _ => format!("{} of {n}", self.find.current + 1),
+                        };
+                        ui.add_sized(
+                            [78.0, 20.0],
+                            egui::Label::new(egui::RichText::new(count).color(self.theme.muted)),
+                        );
+                        if ui.add_enabled(n > 0, egui::Button::new("‹")).on_hover_text("Previous").clicked() {
+                            self.go_find(-1);
+                        }
+                        if ui.add_enabled(n > 0, egui::Button::new("›")).on_hover_text("Next").clicked() {
+                            self.go_find(1);
+                        }
+                        if ui.button("Done").clicked() {
+                            self.close_find();
+                        }
+                    });
+                });
+            });
+    }
+
     fn turn_all(&mut self, ctx: &Context) {
         let on = !self.all_clicked();
         self.turn(ctx, None, on);
@@ -359,14 +488,14 @@ impl App {
     }
 
     /// Text with its highlights and mark drawn in.
-    pub fn text_job(&self, n: &Node, size: f32, wrap: f32) -> LayoutJob {
+    pub fn text_job(&self, id: Id, n: &Node, size: f32, wrap: f32) -> LayoutJob {
         let mut job = LayoutJob::default();
         job.wrap.max_width = wrap;
-        self.append_text(&mut job, n, size, Color32::TRANSPARENT, false);
+        self.append_text(&mut job, id, n, size, Color32::TRANSPARENT, false);
         job
     }
 
-    pub fn append_text(&self, job: &mut LayoutJob, n: &Node, size: f32, background: Color32, quiet: bool) {
+    pub fn append_text(&self, job: &mut LayoutJob, id: Id, n: &Node, size: f32, background: Color32, quiet: bool) {
         let t = &self.theme;
         let base = TextFormat {
             font_id: fonts::text(size),
@@ -381,25 +510,29 @@ impl App {
             strikethrough: if n.mark == Mark::Cut { Stroke::new((size / 13.0).max(1.0), t.red) } else { Stroke::NONE },
             ..Default::default()
         };
-        let lit = TextFormat { background: t.marker(), ..base.clone() };
         if n.text.is_empty() {
             job.append("", 0.0, base);
             return;
         }
+        let found = self.found(id);
+        let len = n.text.chars().count();
+        let mut cuts: Vec<usize> =
+            n.highlights.iter().chain(found.iter().map(|f| &f.0)).flat_map(|r| [r.start, r.end]).collect();
+        cuts.extend([0, len]);
+        cuts.retain(|c| *c <= len);
+        cuts.sort_unstable();
+        cuts.dedup();
         let at = |c| crate::model::byte_at(&n.text, c);
-        let mut from = 0;
-        for h in &n.highlights {
-            let (a, b) = (at(h.start), at(h.end));
-            if a > from {
-                job.append(&n.text[from..a], 0.0, base.clone());
+        for w in cuts.windows(2) {
+            let mut look = base.clone();
+            if n.highlights.iter().any(|h| h.contains(&w[0])) {
+                look.background = t.marker();
             }
-            if b > a.max(from) {
-                job.append(&n.text[a.max(from)..b], 0.0, lit.clone());
+            if let Some((_, current)) = found.iter().find(|f| f.0.contains(&w[0])) {
+                look.background = if *current { t.accent } else { alpha(t.accent, 0.34) };
+                look.color = if *current { t.on_accent() } else { t.text };
             }
-            from = b.max(from);
-        }
-        if from < n.text.len() {
-            job.append(&n.text[from..], 0.0, base);
+            job.append(&n.text[at(w[0])..at(w[1])], 0.0, look);
         }
     }
 
@@ -525,14 +658,14 @@ impl App {
     }
 
     fn ask_save_copy(&mut self, ctx: &Context) {
-        let ask = rfd::FileDialog::new().add_filter("Clack", &["clack"]);
-        if let Some(path) = ask.set_file_name(format!("{}.clack", self.file_title())).save_file() {
+        let ask = rfd::FileDialog::new().add_filter("Clack", &["clck"]);
+        if let Some(path) = ask.set_file_name(format!("{}.clck", self.file_title())).save_file() {
             self.save_copy(ctx, &path);
         }
     }
 
     fn ask_open_copy(&mut self, ctx: &Context) {
-        if let Some(path) = rfd::FileDialog::new().add_filter("Clack", &["clack"]).pick_file() {
+        if let Some(path) = rfd::FileDialog::new().add_filter("Clack", &["clck", "clack"]).pick_file() {
             self.open_copy(ctx, &path);
         }
     }
@@ -579,6 +712,22 @@ impl App {
         if hit(cmd, Key::O) {
             self.ask_open_copy(&ctx);
         }
+        // Escape has already taken the keyboard from the search box by now. An
+        // open card gets it first.
+        if self.find.open && !self.canvas.is_editing() && hit(Modifiers::NONE, Key::Escape) {
+            self.close_find();
+        }
+        if hit(cmd, Key::F) {
+            self.open_find();
+        }
+        if hit(shift, Key::G) || hit(cmd, Key::G) {
+            let back = ctx.input(|i| i.modifiers.shift);
+            if self.find.open {
+                self.go_find(if back { -1 } else { 1 });
+            } else {
+                self.open_find();
+            }
+        }
         if hit(shift, Key::C) {
             self.copy_all(&ctx);
         }
@@ -621,6 +770,13 @@ impl App {
                 }
                 if ui.selectable_label(self.show_look, "Look").clicked() {
                     self.show_look ^= true;
+                }
+                if ui.selectable_label(self.find.open, "Find").clicked() {
+                    if self.find.open {
+                        self.close_find();
+                    } else {
+                        self.open_find();
+                    }
                 }
                 let n = self.doc.shelf.len();
                 let label = if n == 0 { "Shelf".into() } else { format!("Shelf ({n})") };
@@ -689,11 +845,11 @@ impl App {
             self.new_piece(&ctx);
             ui.close();
         }
-        if ui.button("Open a file…").on_hover_text("Add a .clack file to your writing").clicked() {
+        if ui.button("Open a file…").on_hover_text("Add a .clck file to your writing").clicked() {
             ui.close();
             self.ask_open_copy(&ctx);
         }
-        let about = "One .clack file with everything: cards, links, marks and the shelf";
+        let about = "One .clck file with everything: cards, links, marks and the shelf";
         if ui.button("Save a copy…").on_hover_text(about).clicked() {
             ui.close();
             self.ask_save_copy(&ctx);
@@ -994,6 +1150,7 @@ impl App {
                 ("More for a card or paragraph", "Right-click, or its … button".into()),
                 ("Select several", "Drag, or Shift+click".into()),
                 ("Move around", "Right-drag, or scroll".into()),
+                ("Find, next, previous", format!("{}, Enter, Shift+Enter", c(Key::F))),
                 ("Next thing to fix", c(Key::J)),
                 ("Save a copy, open a file", format!("{}, {}", c(Key::S), c(Key::O))),
                 ("Tidy, show all", format!("{}, {}", c(Key::L), c(Key::Num9))),
@@ -1064,6 +1221,7 @@ impl eframe::App for App {
         }
         self.fly(&ctx);
         self.shortcuts(ui);
+        self.refresh_find();
         let size: Vec2 = ctx.content_rect().size();
         if (size - Vec2::from(self.settings.window)).length() > 1.0 && size.x > 100.0 {
             self.settings.window = size.into();
@@ -1085,6 +1243,9 @@ impl eframe::App for App {
         let p = ui.painter();
         p.hline(top.response.rect.x_range(), top.response.rect.bottom(), edge);
         p.hline(low.response.rect.x_range(), low.response.rect.top(), edge);
+        if self.find.open {
+            self.find_bar(&ctx);
+        }
         if self.show_look {
             self.look_window(&ctx);
         }

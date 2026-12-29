@@ -115,7 +115,7 @@ impl Store {
     }
 }
 
-/// Reads a piece from anywhere, such as a `.clack` file someone sent.
+/// Reads a piece from anywhere, such as a `.clck` file someone sent.
 pub fn read_file(path: &Path) -> io::Result<Doc> {
     let mut doc: Doc = serde_json::from_slice(&fs::read(path)?)?;
     doc.repair();

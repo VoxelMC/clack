@@ -129,6 +129,13 @@ pub fn show(app: &mut App, ui: &mut Ui, sheets: &[Sheet]) {
         }
     }
     app.sentence_rects = rects;
+    if let Some(id) = app.canvas.seek.take() {
+        let place = |b: &Block| b.segs.iter().find(|s| s.id == id).map(|s| seg_rect(b, s));
+        if let Some(r) = sheets.iter().flat_map(|s| &s.blocks).find_map(place) {
+            app.canvas.bring(r);
+            ui.ctx().request_repaint();
+        }
+    }
     if app.canvas.free() {
         keys(app, ui, sheets);
     }
@@ -201,7 +208,7 @@ fn compose(app: &App, path: &Path, size: f32, wrap: f32, shared: impl Fn(Id) -> 
         }
         let chosen = app.review.selected.as_ref().is_some_and(|s| s.0 == *path && s.1 == segs.len());
         let back = if chosen { alpha(th.accent, 0.24) } else { Color32::TRANSPARENT };
-        app.append_text(&mut job, &node, size, back, shared(id));
+        app.append_text(&mut job, id, &node, size, back, shared(id));
         segs.push(Seg { id, chars: n..n + len });
         n += len;
     }

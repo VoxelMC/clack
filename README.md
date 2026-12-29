@@ -17,7 +17,7 @@ A paragraph has a × of its own, which moves all of it to the Shelf. The … bes
 
 Paragraphs read left to right across the canvas, then top to bottom. The ¶ numbers show the order. A card with no links stays out of the text unless you right-click it and choose "Use as its own paragraph". Copied and exported text leaves out sentences marked cut.
 
-Drag on empty canvas to select several cards, holding Shift to add to what's selected. Drag with the right button to move around, or just scroll. All the shortcuts are under **Keys**.
+Drag on empty canvas to select several cards, holding Shift to add to what's selected. Drag with the right button to move around, or just scroll. **Find** (⌘F) lights up every match, in cards and paragraphs alike. Enter goes to the next one and Shift+Enter to the one before. All the shortcuts are under **Keys**.
 
 ## Install
 
@@ -37,7 +37,7 @@ Everything stays on your computer and saves as you type. Each piece is a JSON fi
 
 Deleted pieces move to a `deleted` folder beside it.
 
-To back a piece up, move it to another computer or share it, choose **Save a copy…** from the title menu (⌘S). You get one `.clack` file with everything in it: cards, links, marks and the Shelf. **Open a file…** (⌘O) adds one to your writing as a new piece and leaves the file as it was.
+To back a piece up, move it to another computer or share it, choose **Save a copy…** from the title menu (⌘S). You get one `.clck` file with everything in it: cards, links, marks and the Shelf. **Open a file…** (⌘O) adds one to your writing as a new piece and leaves the file as it was.
 
 ## If it crashes
 

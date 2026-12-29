@@ -608,15 +608,48 @@ impl Doc {
         self.nodes.append(&mut part.nodes);
     }
 
+    /// Every sentence once, in the order it reads.
+    fn reading_order(&self) -> Vec<Id> {
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for g in self.groups() {
+            out.extend(g.paths.iter().flatten().chain(&g.nodes).copied().filter(|id| seen.insert(*id)));
+        }
+        out
+    }
+
     /// Sentences that still need attention, in reading order.
     pub fn to_fix(&self) -> Vec<Id> {
-        let (mut seen, mut out) = (HashSet::new(), Vec::new());
-        for id in self.groups().into_iter().flat_map(|g| {
-            let paths: Vec<Id> = g.paths.into_iter().flatten().collect();
-            paths.into_iter().chain(g.nodes)
-        }) {
-            if self.nodes[&id].needs_work() && seen.insert(id) {
-                out.push(id);
+        self.reading_order().into_iter().filter(|id| self.nodes[id].needs_work()).collect()
+    }
+
+    /// Where some words appear, in reading order, as character ranges. Capital
+    /// letters and curly quotes make no difference.
+    pub fn find(&self, words: &str) -> Vec<(Id, Range<usize>)> {
+        let plain = |s: &str| -> Vec<char> {
+            let same = |c: char| match c {
+                '’' | '‘' => '\'',
+                '“' | '”' => '"',
+                // One for one, so that positions still line up.
+                c => c.to_lowercase().next().unwrap_or(c),
+            };
+            s.chars().map(same).collect()
+        };
+        let want = plain(words);
+        if want.iter().all(|c| c.is_whitespace()) {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for id in self.reading_order() {
+            let text = plain(&self.nodes[&id].text);
+            let mut i = 0;
+            while i + want.len() <= text.len() {
+                if text[i..i + want.len()] == want[..] {
+                    out.push((id, i..i + want.len()));
+                    i += want.len();
+                } else {
+                    i += 1;
+                }
             }
         }
         out
@@ -895,6 +928,17 @@ mod tests {
         let g = d.groups();
         d.unlink_all(&g[0]);
         assert!(d.links.is_empty() && d.clicked.is_empty() && d.nodes.len() == 4);
+    }
+
+    #[test]
+    fn finds_words_in_reading_order() {
+        let mut d = Doc::new("t");
+        d.import("It’s the end. The other The.", [500.0, 0.0], 6);
+        d.add("É the", [0.0, 0.0], 0);
+        assert_eq!(d.find("THE"), vec![(3, 2..5), (1, 5..8), (2, 0..3), (2, 5..8), (2, 10..13)]);
+        assert_eq!(d.find("it's").len(), 1);
+        assert_eq!(d.find("é"), vec![(3, 0..1)]);
+        assert!(d.find(" ").is_empty() && d.find("").is_empty() && d.find("zebra").is_empty());
     }
 
     #[test]

@@ -37,6 +37,8 @@ pub struct State {
     reveal: Option<Id>,
     /// Somewhere on screen to ease over to.
     show: Option<Rect>,
+    /// A sentence to go to, once it is known where it is drawn.
+    pub seek: Option<Id>,
     /// Chosen from a paragraph's menu or buttons, by its first sentence.
     pub para: Option<(Id, Para)>,
     /// A sentence in the clicked paragraph last touched.
@@ -61,6 +63,7 @@ impl Default for State {
             glide: None,
             reveal: None,
             show: None,
+            seek: None,
             para: None,
             sheet: None,
         }
@@ -90,6 +93,10 @@ impl State {
         self.current().or(self.sheet)
     }
 
+    pub fn is_editing(&self) -> bool {
+        self.editing.is_some()
+    }
+
     /// No card is open or selected, so keys belong to the sheets.
     pub fn free(&self) -> bool {
         self.editing.is_none() && self.selected.is_empty()
@@ -98,6 +105,22 @@ impl State {
     pub fn pick_sheet(&mut self, id: Id) {
         self.selected.clear();
         self.sheet = Some(id);
+    }
+
+    /// Goes to a sentence, in a card or a clicked paragraph, close enough to read.
+    pub fn seek(&mut self, doc: &Doc, id: Id) {
+        let Some(n) = doc.nodes.get(&id) else { return };
+        if self.zoom < 0.6 {
+            self.zoom = 0.9;
+            self.pan = self.rect.size() / 2.0 - vec2(n.pos[0] + CARD_W / 2.0, n.pos[1]) * self.zoom;
+            self.glide = None;
+        }
+        if doc.clicked.contains(&id) {
+            self.pick_sheet(id);
+            self.seek = Some(id);
+        } else {
+            self.select(id);
+        }
     }
 
     pub fn bring(&mut self, r: Rect) {
@@ -407,10 +430,14 @@ fn fit(app: &mut App, ctx: &Context) {
 /// Eases the view over when the card in hand is off the edge.
 fn glide(app: &mut App, ui: &Ui) {
     let motion = app.settings.motion;
+    // Keep clear of the find bar.
+    let finding = app.finding();
+    let top = if finding { 96.0 } else { 40.0 };
     let c = &mut app.canvas;
     let card = c.reveal.take().filter(|id| app.doc.nodes.contains_key(id)).map(|id| c.card_rect(&app.doc, id));
     if let Some(r) = c.show.take().or(card) {
-        let safe = c.rect.shrink2(vec2(24.0, 40.0));
+        let mut safe = c.rect.shrink2(vec2(24.0, 40.0));
+        safe.min.y = c.rect.top() + top;
         let push = |lo: f32, hi: f32, a: f32, b: f32| {
             if a < lo {
                 lo - a
@@ -425,7 +452,8 @@ fn glide(app: &mut App, ui: &Ui) {
             push(safe.top(), safe.bottom(), r.top(), r.bottom()),
         );
         if d != Vec2::ZERO {
-            c.glide = Some(c.pan + d);
+            // Something found a long way off belongs in the middle, not the corner.
+            c.glide = Some(c.pan + if finding { c.rect.center() - r.center() } else { d });
         }
     }
     if let Some(to) = c.glide {
@@ -463,7 +491,7 @@ fn dots(app: &App, ui: &Ui) {
 
 fn galley(app: &App, ui: &Ui, id: Id) -> Arc<egui::Galley> {
     let z = app.canvas.zoom;
-    let job = app.text_job(&app.doc.nodes[&id], app.settings.font_size * z, (CARD_W - 2.0 * PAD) * z);
+    let job = app.text_job(id, &app.doc.nodes[&id], app.settings.font_size * z, (CARD_W - 2.0 * PAD) * z);
     ui.painter().layout_job(job)
 }
 
@@ -1130,7 +1158,7 @@ fn editor(app: &mut App, ui: &mut Ui, id: Id, at: Rect) {
     let mut layouter = |ui: &Ui, buf: &dyn egui::TextBuffer, wrap: f32| {
         let mut n = before.clone();
         n.set_text(buf.as_str().into());
-        ui.fonts_mut(|f| f.layout_job(shared.text_job(&n, size, wrap)))
+        ui.fonts_mut(|f| f.layout_job(shared.text_job(id, &n, size, wrap)))
     };
     let hint = egui::RichText::new("Say it however it comes out").font(fonts::italic(size)).color(shared.theme.muted);
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(at));
