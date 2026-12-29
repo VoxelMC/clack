@@ -1,0 +1,90 @@
+name: build
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  mac:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: mac-${{ hashFiles('Cargo.lock') }}
+      - run: cargo test --lib --locked
+      - run: ./packaging/mac.sh
+      - name: Start it and look at it
+        run: |
+          lipo -archs dist/image/Clack.app/Contents/MacOS/clack
+          dist/image/Clack.app/Contents/MacOS/clack > dist/run.log 2>&1 &
+          pid=$!
+          sleep 12
+          screencapture -x dist/screen.png || true
+          kill -0 $pid || { cat dist/run.log; exit 1; }
+          kill $pid
+          cat dist/run.log
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Clack-mac
+          path: dist/Clack.dmg
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mac-screenshot
+          path: dist/screen.png
+          retention-days: 7
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: windows-${{ hashFiles('Cargo.lock') }}
+      - run: cargo test --lib --locked
+      - run: cargo build --release --locked
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Clack-windows
+          path: target/release/clack.exe
+          if-no-files-found: error
+
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: linux-${{ hashFiles('Cargo.lock') }}
+      - run: sudo apt-get update && sudo apt-get install -y libasound2-dev mesa-vulkan-drivers libxkbcommon-x11-0 xvfb
+      - run: rustup component add clippy rustfmt
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo test --locked
+      - run: cargo build --release --locked
+      - name: Start it
+        run: |
+          status=0
+          timeout 10 xvfb-run -a target/release/clack || status=$?
+          test $status -eq 124
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Clack-linux
+          path: target/release/clack
+          if-no-files-found: error

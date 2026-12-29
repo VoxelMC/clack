@@ -1,2 +1,50 @@
-# clack
-Write in sentences. Click them together, clack them apart.
+# Clack
+
+A writing app where every sentence is a card. Lay your thoughts out on a canvas, link them in any order, then **click** them together into paragraphs. Read it back, mark what needs work, and **clack** it all apart again.
+
+## The cycle
+
+1. **Write.** Double-click the canvas and type. Enter starts the next sentence, already linked. Shift+Enter tries the same sentence another way.
+2. **Click** (⌘↩ or Ctrl+Enter). Linked cards snap into paragraphs.
+3. **Review.** Click a sentence to mark it keep, rework or cut. Drag across words to highlight them. If a sentence leads to several others, you see every version of the paragraph: untick the ones you don't want.
+4. **Clack** (the same keys). Your ticked versions come back as cards, with the marks still on them. "to fix" takes you through them one by one.
+
+Versions you don't keep go to the **Shelf**, and so do deleted sentences. You can put any of them back.
+
+Paragraphs read left to right across the canvas, then top to bottom. The ¶ numbers show the order. A card with no links stays out of the text unless you right-click it and choose "Use as its own paragraph". Copied and exported text leaves out sentences marked cut. All the shortcuts are under **Keys**.
+
+## Install
+
+Open the latest run under **Actions → build** and download the file for your computer.
+
+**Mac:** open `Clack.dmg` and drag Clack to Applications. The app isn't signed with an Apple developer certificate, so the first time, macOS will refuse to open it. Go to System Settings → Privacy & Security and choose **Open Anyway**.
+
+**Windows:** run `clack.exe`. If SmartScreen appears, choose More info → Run anyway.
+
+## Your files
+
+Everything stays on your computer and saves as you type. Each piece is a JSON file:
+
+- Mac: `~/Library/Application Support/io.github.VoxelMC.Clack/writing`
+- Windows: `%APPDATA%\VoxelMC\Clack\data\writing`
+- Linux: `~/.local/share/clack/writing`
+
+Deleted pieces move to a `deleted` folder beside it.
+
+## Build it yourself
+
+Install [Rust](https://rustup.rs), then run `cargo run --release`. On Linux you also need `libasound2-dev`. `./packaging/mac.sh` makes the Mac disk image.
+
+`cargo test` runs everything, including tests that drive the real interface. Set `CLACK_SHOTS=some/folder` to save screenshots from them.
+
+| File | What it does |
+| --- | --- |
+| `src/model.rs` | Sentences, links, versions, the shelf. No interface code. |
+| `src/canvas.rs` | Write: cards on the canvas |
+| `src/review.rs` | Review: paragraphs, marks, highlights |
+| `src/app.rs` | Window, panels, shortcuts, undo, saving |
+| `src/theme.rs` | Colours and grain |
+| `src/audio.rs` | The click and clack sounds, made in code |
+| `src/fonts.rs`, `src/store.rs` | System fonts, files |
+
+Lora is included under the SIL Open Font License (`assets/Lora-OFL.txt`).

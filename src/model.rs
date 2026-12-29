@@ -1,0 +1,849 @@
+//! The document: sentences, the links between them, and what clicking and
+//! clacking does to both. Nothing in here knows about the interface.
+
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::ops::Range;
+
+pub type Id = u64;
+pub type Path = Vec<Id>;
+
+/// Most versions of one paragraph that review will lay out at once.
+pub const MAX_VARIANTS: usize = 48;
+pub const CARD_W: f32 = 280.0;
+pub const GAP_X: f32 = 44.0;
+pub const GAP_Y: f32 = 34.0;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Mark {
+    #[default]
+    None,
+    Keep,
+    Rework,
+    Cut,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Node {
+    pub text: String,
+    pub pos: [f32; 2],
+    #[serde(default)]
+    pub color: u8,
+    #[serde(default)]
+    pub mark: Mark,
+    /// Character ranges to look at on the next pass. Sorted, never overlapping.
+    #[serde(default)]
+    pub highlights: Vec<Range<usize>>,
+    /// An unlinked sentence that should still count as a paragraph.
+    #[serde(default)]
+    pub solo: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Shelved {
+    pub id: Id,
+    pub node: Node,
+    pub links: Vec<(Id, Id)>,
+    /// Links made to close the gap this one left. They go when it returns.
+    #[serde(default)]
+    pub healed: Vec<(Id, Id)>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Stage {
+    #[default]
+    Write,
+    Review,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Doc {
+    pub title: String,
+    pub nodes: BTreeMap<Id, Node>,
+    pub links: Vec<(Id, Id)>,
+    #[serde(default)]
+    pub shelf: Vec<Shelved>,
+    pub next_id: Id,
+    #[serde(default)]
+    pub stage: Stage,
+    /// Versions whose box is unticked in the current review.
+    #[serde(default)]
+    pub unticked: BTreeSet<Path>,
+}
+
+/// One paragraph, in all of its versions.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Group {
+    pub nodes: BTreeSet<Id>,
+    pub paths: Vec<Path>,
+    /// There were more than `MAX_VARIANTS` versions; the rest are not shown.
+    pub truncated: bool,
+    /// A single unlinked sentence that is not marked as its own paragraph.
+    pub loose: bool,
+}
+
+impl Doc {
+    pub fn new(title: &str) -> Self {
+        Self { title: title.into(), next_id: 1, ..Default::default() }
+    }
+
+    pub fn add(&mut self, text: &str, pos: [f32; 2], color: u8) -> Id {
+        // Never reuse an id that a hand-edited or older file already holds.
+        let top = self.nodes.keys().copied().chain(self.shelf.iter().map(|s| s.id)).max().unwrap_or(0);
+        let id = self.next_id.max(top + 1);
+        self.next_id = id + 1;
+        self.nodes.insert(id, Node { text: text.into(), pos, color, ..Default::default() });
+        id
+    }
+
+    pub fn children(&self, id: Id) -> Vec<Id> {
+        self.links.iter().filter(|l| l.0 == id).map(|l| l.1).collect()
+    }
+
+    pub fn parents(&self, id: Id) -> Vec<Id> {
+        self.links.iter().filter(|l| l.1 == id).map(|l| l.0).collect()
+    }
+
+    pub fn reaches(&self, from: Id, to: Id) -> bool {
+        let next = self.child_map();
+        let (mut stack, mut seen) = (vec![from], HashSet::new());
+        while let Some(n) = stack.pop() {
+            if n == to {
+                return true;
+            }
+            if seen.insert(n) {
+                stack.extend(next.get(&n).into_iter().flatten());
+            }
+        }
+        false
+    }
+
+    fn child_map(&self) -> HashMap<Id, Vec<Id>> {
+        let mut map: HashMap<Id, Vec<Id>> = HashMap::new();
+        for &(a, b) in &self.links {
+            map.entry(a).or_default().push(b);
+        }
+        map
+    }
+
+    /// Links two sentences. Refuses anything that would loop back on itself,
+    /// since a loop has no reading order.
+    pub fn link(&mut self, a: Id, b: Id) -> bool {
+        if a == b
+            || !self.nodes.contains_key(&a)
+            || !self.nodes.contains_key(&b)
+            || self.links.contains(&(a, b))
+            || self.reaches(b, a)
+        {
+            return false;
+        }
+        self.links.push((a, b));
+        true
+    }
+
+    pub fn unlink(&mut self, a: Id, b: Id) {
+        self.links.retain(|l| *l != (a, b));
+    }
+
+    /// Adds the sentence that follows `from`. In the middle of a paragraph it
+    /// goes in between, taking over whatever `from` used to lead to.
+    pub fn insert_after(&mut self, from: Id, text: &str, height: f32) -> Id {
+        let Some(n) = self.nodes.get(&from).cloned() else { return self.add(text, [0.0, 0.0], 0) };
+        let below = self.descendants(from);
+        let id = self.add(text, [n.pos[0], n.pos[1] + height + GAP_Y], n.color);
+        for l in self.links.iter_mut().filter(|l| l.0 == from) {
+            l.0 = id;
+        }
+        self.links.push((from, id));
+        for d in below {
+            if let Some(d) = self.nodes.get_mut(&d) {
+                d.pos[1] += 60.0 + GAP_Y;
+            }
+        }
+        id
+    }
+
+    /// Adds another take on `of`: same sentence before it, its own path after.
+    pub fn add_variant(&mut self, of: Id, colors: u8) -> Id {
+        let Some(n) = self.nodes.get(&of).cloned() else { return self.add("", [0.0, 0.0], 0) };
+        let parents = self.parents(of);
+        let siblings: BTreeSet<Id> = parents.iter().flat_map(|p| self.children(*p)).chain([of]).collect();
+        let right = siblings.iter().filter_map(|s| self.nodes.get(s)).map(|s| s.pos[0]).fold(n.pos[0], f32::max);
+        let color = (n.color + siblings.len() as u8) % colors.max(1);
+        let id = self.add("", [right + CARD_W + GAP_X, n.pos[1]], color);
+        for p in parents {
+            self.links.push((p, id));
+        }
+        id
+    }
+
+    pub fn descendants(&self, id: Id) -> BTreeSet<Id> {
+        let next = self.child_map();
+        let mut seen = BTreeSet::new();
+        let mut stack: Vec<Id> = next.get(&id).cloned().unwrap_or_default();
+        while let Some(n) = stack.pop() {
+            if seen.insert(n) {
+                stack.extend(next.get(&n).into_iter().flatten());
+            }
+        }
+        seen
+    }
+
+    /// Takes a sentence out and closes the gap it leaves.
+    pub fn remove(&mut self, id: Id, shelve: bool) {
+        let Some(node) = self.nodes.remove(&id) else { return };
+        let (parents, children) = (self.parents(id), self.children(id));
+        let links: Vec<_> = self.links.iter().copied().filter(|l| l.0 == id || l.1 == id).collect();
+        self.links.retain(|l| l.0 != id && l.1 != id);
+        let mut healed = Vec::new();
+        for &p in &parents {
+            for &c in &children {
+                if self.link(p, c) {
+                    healed.push((p, c));
+                }
+            }
+        }
+        if shelve && !node.text.trim().is_empty() {
+            self.shelf.push(Shelved { id, node, links, healed });
+        }
+    }
+
+    pub fn unshelve(&mut self, index: usize) -> Option<Id> {
+        if index >= self.shelf.len() {
+            return None;
+        }
+        let s = self.shelf.remove(index);
+        self.nodes.insert(s.id, s.node);
+        self.links.retain(|l| !s.healed.contains(l));
+        // A neighbour may still be on the shelf. Leave the link with it, so
+        // that the two join up again in whichever order they come back.
+        for (a, b) in s.links {
+            let other = if a == s.id { b } else { a };
+            if self.nodes.contains_key(&other) {
+                self.link(a, b);
+            } else if let Some(o) = self.shelf.iter_mut().find(|o| o.id == other)
+                && !o.links.contains(&(a, b))
+            {
+                o.links.push((a, b));
+            }
+        }
+        Some(s.id)
+    }
+
+    /// Every paragraph on the canvas, in reading order: columns from left to
+    /// right, and top to bottom inside a column.
+    pub fn groups(&self) -> Vec<Group> {
+        let next = self.child_map();
+        let mut around: HashMap<Id, Vec<Id>> = HashMap::new();
+        let mut has_parent = HashSet::new();
+        for &(a, b) in &self.links {
+            around.entry(a).or_default().push(b);
+            around.entry(b).or_default().push(a);
+            has_parent.insert(b);
+        }
+        let mut seen = HashSet::new();
+        let mut found: Vec<([f32; 2], Group)> = Vec::new();
+        for (&start, node) in &self.nodes {
+            if seen.contains(&start) {
+                continue;
+            }
+            let (mut nodes, mut stack) = (BTreeSet::new(), vec![start]);
+            while let Some(n) = stack.pop() {
+                if seen.insert(n) {
+                    nodes.insert(n);
+                    stack.extend(around.get(&n).into_iter().flatten());
+                }
+            }
+            let single = nodes.len() == 1;
+            if single && node.text.trim().is_empty() {
+                continue;
+            }
+            let mut roots: Vec<Id> = nodes.iter().copied().filter(|n| !has_parent.contains(n)).collect();
+            roots.sort_by(|a, b| {
+                let (a, b) = (self.nodes[a].pos, self.nodes[b].pos);
+                a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1]))
+            });
+            let mut paths = Vec::new();
+            for &r in &roots {
+                walk(&next, &mut vec![r], &mut paths);
+            }
+            let truncated = paths.len() > MAX_VARIANTS;
+            paths.truncate(MAX_VARIANTS);
+            let at = roots.first().map_or(node.pos, |r| self.nodes[r].pos);
+            found.push((at, Group { nodes, paths, truncated, loose: single && !node.solo }));
+        }
+        found.sort_by(|a, b| a.0[0].total_cmp(&b.0[0]));
+        let (mut column, mut start) = (0usize, f32::NEG_INFINITY);
+        let mut keyed: Vec<(usize, f32, Group)> = Vec::new();
+        for (at, g) in found {
+            if at[0] - start > CARD_W * 0.75 {
+                column += 1;
+                start = at[0];
+            }
+            keyed.push((column, at[1], g));
+        }
+        keyed.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
+        keyed.into_iter().map(|k| k.2).collect()
+    }
+
+    /// Leaves review: ticked versions stay, everything only the unticked ones
+    /// used goes to the shelf. Returns how many sentences moved there.
+    pub fn apply_ticks(&mut self) -> usize {
+        let before = self.shelf.len();
+        for g in self.groups() {
+            if g.truncated || g.paths.len() < 2 || !g.paths.iter().any(|p| self.unticked.contains(p)) {
+                continue;
+            }
+            let kept: Vec<Path> = g.paths.iter().filter(|p| !self.unticked.contains(*p)).cloned().collect();
+            self.keep_only(&g, &kept);
+        }
+        self.unticked.clear();
+        self.shelf.len() - before
+    }
+
+    fn keep_only(&mut self, g: &Group, kept: &[Path]) {
+        let used: BTreeSet<Id> = kept.iter().flatten().copied().collect();
+        let old: Vec<(Id, Id)> = self.links.iter().copied().filter(|l| g.nodes.contains(&l.0)).collect();
+        for &id in g.nodes.difference(&used) {
+            let links = old.iter().copied().filter(|l| l.0 == id || l.1 == id).collect();
+            if let Some(node) = self.nodes.remove(&id)
+                && !node.text.trim().is_empty()
+            {
+                self.shelf.push(Shelved { id, node, links, healed: Vec::new() });
+            }
+        }
+        let edges: BTreeSet<(Id, Id)> = kept.iter().flat_map(|p| p.windows(2).map(|w| (w[0], w[1]))).collect();
+        self.links.retain(|l| !g.nodes.contains(&l.0) || edges.contains(l));
+
+        // Two kept versions that cross at a shared sentence can spell out a
+        // version that was unticked. Then the shared part needs its own copy.
+        let wanted: BTreeSet<&Path> = kept.iter().collect();
+        let spelled: Vec<Path> = self
+            .groups()
+            .into_iter()
+            .filter(|h| h.nodes.iter().any(|n| used.contains(n)))
+            .flat_map(|h| h.paths)
+            .collect();
+        if spelled.len() == wanted.len() && spelled.iter().all(|p| wanted.contains(p)) {
+            return;
+        }
+        self.links.retain(|l| !used.contains(&l.0));
+        let mut tree: BTreeMap<Path, Id> = BTreeMap::new();
+        let mut taken: HashMap<Id, u32> = HashMap::new();
+        for p in kept {
+            for i in 0..p.len() {
+                let prefix = p[..=i].to_vec();
+                if tree.contains_key(&prefix) {
+                    continue;
+                }
+                let copies = taken.entry(p[i]).or_insert(0);
+                let id = if *copies == 0 {
+                    p[i]
+                } else {
+                    let mut n = self.nodes[&p[i]].clone();
+                    n.pos[0] += *copies as f32 * (CARD_W + GAP_X);
+                    let id = self.add("", n.pos, n.color);
+                    self.nodes.insert(id, n);
+                    id
+                };
+                *copies += 1;
+                if i > 0 {
+                    let parent = tree[&p[..i].to_vec()];
+                    self.links.push((parent, id));
+                }
+                tree.insert(prefix, id);
+            }
+        }
+    }
+
+    /// Splits a sentence at a character, linking the second half after it.
+    pub fn split(&mut self, id: Id, at: usize, height: f32) -> Id {
+        let Some(n) = self.nodes.get(&id).cloned() else { return id };
+        let (head, tail) = n.text.split_at(byte_at(&n.text, at));
+        let lead = tail.chars().take_while(|c| c.is_whitespace()).count();
+        let start = at + lead;
+        let new = self.insert_after(id, tail.trim(), height);
+        let len = tail.trim().chars().count();
+        let after = n.highlights.iter().filter(|h| h.end > start);
+        self.nodes.get_mut(&new).unwrap().highlights = after
+            .map(|h| h.start.saturating_sub(start)..(h.end - start).min(len))
+            .filter(|h| h.start < h.end)
+            .collect();
+        let first = self.nodes.get_mut(&id).unwrap();
+        first.text = head.trim_end().to_string();
+        let len = first.text.chars().count();
+        first.highlights = n.highlights.iter().map(|h| h.start..h.end.min(len)).filter(|h| h.start < h.end).collect();
+        new
+    }
+
+    /// Lines the paragraphs up as columns, with versions side by side.
+    pub fn tidy(&mut self, height: &dyn Fn(Id) -> f32) {
+        let groups = self.groups();
+        let left = self.nodes.values().map(|n| n.pos[0]).fold(f32::INFINITY, f32::min);
+        let top = self.nodes.values().map(|n| n.pos[1]).fold(f32::INFINITY, f32::min);
+        if !left.is_finite() {
+            return;
+        }
+        let (mut x, mut loose_y) = (left, top);
+        for g in groups.iter().filter(|g| !g.loose) {
+            let mut depth: HashMap<Id, usize> = HashMap::new();
+            // Longest way in decides the row, so a link never points upwards.
+            let mut order: Vec<Id> = Vec::new();
+            let mut waiting: HashMap<Id, usize> = g.nodes.iter().map(|&n| (n, self.parents(n).len())).collect();
+            let mut ready: Vec<Id> = g.nodes.iter().copied().filter(|n| waiting[n] == 0).collect();
+            while let Some(n) = ready.pop() {
+                order.push(n);
+                let d = depth.get(&n).copied().unwrap_or(0);
+                for c in self.children(n) {
+                    let e = depth.entry(c).or_insert(0);
+                    *e = (*e).max(d + 1);
+                    let w = waiting.get_mut(&c).unwrap();
+                    *w -= 1;
+                    if *w == 0 {
+                        ready.push(c);
+                    }
+                }
+            }
+            let mut rows: BTreeMap<usize, Vec<Id>> = BTreeMap::new();
+            for n in order {
+                rows.entry(depth.get(&n).copied().unwrap_or(0)).or_default().push(n);
+            }
+            let widest = rows.values().map(Vec::len).max().unwrap_or(1) as f32;
+            let width = widest * CARD_W + (widest - 1.0) * GAP_X;
+            let mut y = top;
+            for row in rows.values_mut() {
+                row.sort_by(|a, b| self.nodes[a].pos[0].total_cmp(&self.nodes[b].pos[0]));
+                let w = row.len() as f32 * CARD_W + (row.len() as f32 - 1.0) * GAP_X;
+                for (i, id) in row.iter().enumerate() {
+                    let px = x + (width - w) / 2.0 + i as f32 * (CARD_W + GAP_X);
+                    self.nodes.get_mut(id).unwrap().pos = [px, y];
+                }
+                y += row.iter().map(|&n| height(n)).fold(0.0, f32::max) + GAP_Y;
+            }
+            x += width + GAP_X * 1.6;
+        }
+        for g in groups.iter().filter(|g| g.loose) {
+            for id in &g.nodes {
+                self.nodes.get_mut(id).unwrap().pos = [x, loose_y];
+                loose_y += height(*id) + GAP_Y;
+            }
+        }
+    }
+
+    /// Turns pasted text into linked sentences, one column per paragraph.
+    pub fn import(&mut self, text: &str, at: [f32; 2], colors: u8) -> Vec<Id> {
+        let mut ids = Vec::new();
+        let paragraphs: Vec<Vec<String>> = split_paragraphs(text).iter().map(|p| split_sentences(p)).collect();
+        for (i, p) in paragraphs.iter().filter(|p| !p.is_empty()).enumerate() {
+            let x = at[0] + i as f32 * (CARD_W + GAP_X * 1.6);
+            let color = (self.groups().len() as u8) % colors.max(1);
+            let (mut y, mut last) = (at[1], None);
+            for s in p {
+                let id = self.add(s, [x, y], color);
+                y += guess_height(s) + GAP_Y;
+                if let Some(l) = last {
+                    self.links.push((l, id));
+                }
+                last = Some(id);
+                ids.push(id);
+            }
+            if p.len() == 1 && paragraphs.len() > 1 {
+                self.nodes.get_mut(ids.last().unwrap()).unwrap().solo = true;
+            }
+        }
+        ids
+    }
+
+    /// Paragraphs as plain text: ticked versions only, without cut sentences.
+    pub fn export(&self) -> String {
+        let mut out = Vec::new();
+        let groups = self.groups();
+        let all_loose = groups.iter().all(|g| g.loose);
+        for g in groups.iter().filter(|g| !g.loose || all_loose) {
+            for p in g.paths.iter().filter(|p| !self.unticked.contains(*p)) {
+                let s: Vec<&str> = p
+                    .iter()
+                    .map(|id| &self.nodes[id])
+                    .filter(|n| n.mark != Mark::Cut)
+                    .map(|n| n.text.trim())
+                    .filter(|t| !t.is_empty())
+                    .collect();
+                if !s.is_empty() {
+                    out.push(s.join(" "));
+                }
+            }
+        }
+        out.join("\n\n")
+    }
+
+    /// Sentences that still need attention, in reading order.
+    pub fn to_fix(&self) -> Vec<Id> {
+        let (mut seen, mut out) = (HashSet::new(), Vec::new());
+        for id in self.groups().into_iter().flat_map(|g| {
+            let paths: Vec<Id> = g.paths.into_iter().flatten().collect();
+            paths.into_iter().chain(g.nodes)
+        }) {
+            if self.nodes[&id].needs_work() && seen.insert(id) {
+                out.push(id);
+            }
+        }
+        out
+    }
+
+    pub fn words(&self) -> usize {
+        self.nodes.values().map(|n| n.text.split_whitespace().count()).sum()
+    }
+
+    /// Drops anything a damaged or hand-edited file could trip over.
+    pub fn repair(&mut self) {
+        let links = std::mem::take(&mut self.links);
+        for (a, b) in links {
+            self.link(a, b);
+        }
+        for n in self.nodes.values_mut() {
+            let len = n.text.chars().count();
+            let hl = std::mem::take(&mut n.highlights);
+            for h in hl {
+                n.highlight(h.start..h.end.min(len));
+            }
+            if !n.pos.iter().all(|p| p.is_finite()) {
+                n.pos = [0.0, 0.0];
+            }
+        }
+    }
+}
+
+fn walk(next: &HashMap<Id, Vec<Id>>, path: &mut Path, out: &mut Vec<Path>) {
+    if out.len() > MAX_VARIANTS {
+        return;
+    }
+    match next.get(path.last().unwrap()) {
+        Some(kids) if !kids.is_empty() => {
+            for &k in kids {
+                path.push(k);
+                walk(next, path, out);
+                path.pop();
+            }
+        }
+        _ => out.push(path.clone()),
+    }
+}
+
+impl Node {
+    pub fn highlight(&mut self, r: Range<usize>) {
+        if r.start >= r.end {
+            return;
+        }
+        let (mut start, mut end) = (r.start, r.end);
+        self.highlights.retain(|h| {
+            let apart = h.end < start || h.start > end;
+            if !apart {
+                start = start.min(h.start);
+                end = end.max(h.end);
+            }
+            apart
+        });
+        self.highlights.push(start..end);
+        self.highlights.sort_by_key(|h| h.start);
+    }
+
+    /// Highlights a range, or clears it if all of it was highlighted already.
+    pub fn toggle_highlight(&mut self, r: Range<usize>) {
+        if r.start >= r.end {
+            return;
+        }
+        if !self.highlights.iter().any(|h| h.start <= r.start && h.end >= r.end) {
+            return self.highlight(r);
+        }
+        let hl = std::mem::take(&mut self.highlights);
+        for h in hl {
+            for part in [h.start..h.end.min(r.start), h.start.max(r.end)..h.end] {
+                if part.start < part.end {
+                    self.highlights.push(part);
+                }
+            }
+        }
+    }
+
+    pub fn needs_work(&self) -> bool {
+        matches!(self.mark, Mark::Rework | Mark::Cut) || !self.highlights.is_empty()
+    }
+
+    /// Replaces the text and slides highlights along with the words they mark.
+    pub fn set_text(&mut self, new: String) {
+        let (a, b): (Vec<char>, Vec<char>) = (self.text.chars().collect(), new.chars().collect());
+        let head = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+        let room = a.len().min(b.len()) - head;
+        let tail = a.iter().rev().zip(b.iter().rev()).take(room).take_while(|(x, y)| x == y).count();
+        let (old_end, new_end) = (a.len() - tail, b.len() - tail);
+        let map = |i: usize, is_end: bool| {
+            if i <= head && (i < head || is_end || old_end > head) {
+                i
+            } else if i >= old_end {
+                i + new_end - old_end
+            } else if is_end {
+                new_end
+            } else {
+                head
+            }
+        };
+        let hl = std::mem::take(&mut self.highlights);
+        self.text = new;
+        for h in hl {
+            self.highlight(map(h.start, false)..map(h.end, true).min(b.len()));
+        }
+    }
+}
+
+pub fn byte_at(s: &str, chars: usize) -> usize {
+    s.char_indices().nth(chars).map_or(s.len(), |(i, _)| i)
+}
+
+fn guess_height(s: &str) -> f32 {
+    (s.chars().count() as f32 / 32.0).ceil().max(1.0) * 25.0 + 28.0
+}
+
+fn split_paragraphs(text: &str) -> Vec<String> {
+    let text = text.replace("\r\n", "\n").replace('\r', "\n");
+    let mut out = vec![String::new()];
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            out.push(String::new());
+            continue;
+        }
+        let last = out.last_mut().unwrap();
+        if !last.is_empty() {
+            last.push(' ');
+        }
+        last.push_str(line);
+    }
+    out.retain(|p| !p.is_empty());
+    out
+}
+
+const ABBREVIATIONS: &[&str] = &[
+    "dr", "mr", "mrs", "ms", "prof", "st", "jr", "sr", "vs", "etc", "e.g", "i.e", "fig", "figs", "eq", "al", "no",
+    "vol", "pp", "cf", "approx", "ca", "dept", "inc", "ltd", "u.s", "u.k", "ph.d",
+];
+
+pub fn split_sentences(text: &str) -> Vec<String> {
+    let c: Vec<char> = text.chars().collect();
+    let (mut out, mut start, mut i) = (Vec::new(), 0, 0);
+    while i < c.len() {
+        if !matches!(c[i], '.' | '!' | '?' | '…' | '。' | '！' | '？') {
+            i += 1;
+            continue;
+        }
+        let stop = i;
+        while i < c.len() && matches!(c[i], '.' | '!' | '?' | '…' | '。' | '！' | '？') {
+            i += 1;
+        }
+        let run = i - stop;
+        while i < c.len() && matches!(c[i], '"' | '\'' | '”' | '’' | ')' | ']' | '»') {
+            i += 1;
+        }
+        let wide = matches!(c[stop], '。' | '！' | '？');
+        if i < c.len() && !c[i].is_whitespace() && !wide {
+            continue;
+        }
+        let mut next = i;
+        while next < c.len() && c[next].is_whitespace() {
+            next += 1;
+        }
+        if c[stop] == '.' && run == 1 && next < c.len() {
+            let from = c[start..stop].iter().rposition(|x| x.is_whitespace()).map_or(start, |p| start + p + 1);
+            let word: String = c[from..stop].iter().filter(|x| !matches!(x, '(' | '[' | '"' | '“')).collect();
+            let initial = word.chars().count() == 1 && word.chars().all(|x| x.is_uppercase()) && word != "I";
+            if initial || ABBREVIATIONS.contains(&word.to_lowercase().as_str()) {
+                continue;
+            }
+        }
+        if next < c.len() && c[next].is_lowercase() && !wide {
+            continue;
+        }
+        out.push(c[start..i].iter().collect::<String>().trim().to_string());
+        start = next;
+        i = next;
+    }
+    if start < c.len() {
+        out.push(c[start..].iter().collect::<String>().trim().to_string());
+    }
+    out.retain(|s| !s.is_empty());
+    out
+}
+
+#[cfg(test)]
+#[allow(clippy::single_range_in_vec_init)]
+mod tests {
+    use super::*;
+
+    /// a leads to b, c and d; each of those leads to e.
+    fn fan() -> Doc {
+        let mut d = Doc::new("t");
+        for (i, s) in ["A.", "B.", "C.", "D.", "E."].iter().enumerate() {
+            d.add(s, [i as f32, i as f32 * 100.0], 0);
+        }
+        for m in 2..=4 {
+            assert!(d.link(1, m) && d.link(m, 5));
+        }
+        d
+    }
+
+    fn texts(d: &Doc) -> BTreeSet<String> {
+        let words = |p: &Path| p.iter().map(|i| d.nodes[i].text.as_str()).collect::<Vec<_>>().join(" ");
+        d.groups().iter().flat_map(|g| g.paths.iter().map(words).collect::<Vec<_>>()).collect()
+    }
+
+    #[test]
+    fn one_to_many_makes_every_version() {
+        let g = fan().groups();
+        assert_eq!(g.len(), 1);
+        assert_eq!(g[0].paths, vec![vec![1, 2, 5], vec![1, 3, 5], vec![1, 4, 5]]);
+    }
+
+    #[test]
+    fn only_ticked_versions_come_back() {
+        let mut d = fan();
+        d.unticked.insert(vec![1, 3, 5]);
+        assert_eq!(d.apply_ticks(), 1);
+        assert_eq!(texts(&d), ["A. B. E.", "A. D. E."].map(String::from).into());
+        assert_eq!(d.shelf[0].node.text, "C.");
+        assert!(d.unticked.is_empty());
+        d.unshelve(0);
+        assert_eq!(texts(&d).len(), 3);
+    }
+
+    #[test]
+    fn unticking_all_shelves_the_paragraph_and_it_can_all_return() {
+        let mut d = fan();
+        let before = texts(&d);
+        d.unticked = d.groups()[0].paths.iter().cloned().collect();
+        assert_eq!(d.apply_ticks(), 5);
+        assert!(d.nodes.is_empty());
+        while d.unshelve(0).is_some() {}
+        assert_eq!(texts(&d), before);
+    }
+
+    #[test]
+    fn crossing_versions_do_not_revive_an_unticked_one() {
+        let mut d = Doc::new("t");
+        for s in ["A.", "B.", "C.", "D.", "E."] {
+            d.add(s, [0.0, 0.0], 0);
+        }
+        for (a, b) in [(1, 3), (2, 3), (3, 4), (3, 5)] {
+            d.link(a, b);
+        }
+        d.unticked = [vec![1, 3, 5], vec![2, 3, 4]].into();
+        d.apply_ticks();
+        assert_eq!(texts(&d), ["A. C. D.", "B. C. E."].map(String::from).into());
+    }
+
+    #[test]
+    fn loops_are_refused() {
+        let mut d = fan();
+        assert!(!d.link(5, 1) && !d.link(1, 1) && !d.link(1, 2));
+        d.links.push((5, 1));
+        d.repair();
+        assert_eq!(d.groups()[0].paths.len(), 3);
+    }
+
+    #[test]
+    fn enter_in_the_middle_inserts_and_deleting_heals() {
+        let mut d = Doc::new("t");
+        d.import("One. Two.", [0.0, 0.0], 6);
+        let id = d.insert_after(1, "Mid.", 50.0);
+        assert_eq!(d.export(), "One. Mid. Two.");
+        d.remove(id, true);
+        assert_eq!(d.export(), "One. Two.");
+        d.unshelve(0);
+        assert_eq!(d.export(), "One. Mid. Two.");
+    }
+
+    #[test]
+    fn splitting_carries_highlights() {
+        let mut d = Doc::new("t");
+        let id = d.add("Red fox. Blue bird.", [0.0, 0.0], 0);
+        let n = d.nodes.get_mut(&id).unwrap();
+        n.highlight(4..7);
+        n.highlight(9..13);
+        let b = d.split(id, 8, 50.0);
+        assert_eq!((d.nodes[&id].text.as_str(), d.nodes[&b].text.as_str()), ("Red fox.", "Blue bird."));
+        assert_eq!((d.nodes[&id].highlights.clone(), d.nodes[&b].highlights.clone()), (vec![4..7], vec![0..4]));
+    }
+
+    #[test]
+    fn highlights_follow_edits() {
+        let mut n = Node { text: "a bad word".into(), ..Default::default() };
+        n.highlight(2..5);
+        for (text, want) in [("so a bad word", "bad"), ("so a bad new word", "bad"), ("so a baad new word", "baad")] {
+            n.set_text(text.into());
+            let h = n.highlights[0].clone();
+            assert_eq!(n.text.chars().skip(h.start).take(h.len()).collect::<String>(), want);
+        }
+        n.set_text("so a  new word".into());
+        assert!(n.highlights.is_empty());
+        n.set_text(String::new());
+        assert!(n.highlights.is_empty());
+    }
+
+    #[test]
+    fn highlighting_twice_clears() {
+        let mut n = Node { text: "one two three".into(), ..Default::default() };
+        n.toggle_highlight(0..13);
+        n.toggle_highlight(4..7);
+        assert_eq!(n.highlights, vec![0..4, 7..13]);
+        n.toggle_highlight(4..7);
+        assert_eq!(n.highlights, vec![0..13]);
+    }
+
+    #[test]
+    fn sentences_split_sensibly() {
+        assert_eq!(
+            split_sentences("Dr. Smith et al. agree, e.g. here. \"Really?\" Yes! It costs 3.50 today... Fine"),
+            ["Dr. Smith et al. agree, e.g. here.", "\"Really?\"", "Yes!", "It costs 3.50 today...", "Fine"]
+        );
+        assert_eq!(split_sentences("  "), Vec::<String>::new());
+        assert_eq!(split_sentences("So do I. Next."), ["So do I.", "Next."]);
+    }
+
+    #[test]
+    fn export_skips_cut_and_loose_and_keeps_column_order() {
+        let mut d = Doc::new("t");
+        d.import("One. Two. Three.\n\nSecond para. More.", [0.0, 0.0], 6);
+        d.add("Stray thought", [900.0, 0.0], 0);
+        d.nodes.get_mut(&2).unwrap().mark = Mark::Cut;
+        assert_eq!(d.export(), "One. Three.\n\nSecond para. More.");
+        assert_eq!(d.to_fix(), vec![2]);
+    }
+
+    #[test]
+    fn tidy_never_overlaps() {
+        let mut d = fan();
+        d.import("X. Y.", [5.0, 5.0], 6);
+        d.tidy(&|_| 80.0);
+        let p: Vec<[f32; 2]> = d.nodes.values().map(|n| n.pos).collect();
+        for (i, a) in p.iter().enumerate() {
+            for b in &p[i + 1..] {
+                assert!((a[0] - b[0]).abs() >= CARD_W || (a[1] - b[1]).abs() >= 80.0);
+            }
+        }
+    }
+
+    #[test]
+    fn huge_fans_are_capped_and_never_thrown_away() {
+        let mut d = Doc::new("t");
+        let mut last = d.add("s", [0.0, 0.0], 0);
+        for _ in 0..12 {
+            let (a, b, j) = (d.add("a", [0.0; 2], 0), d.add("b", [0.0; 2], 0), d.add("j", [0.0; 2], 0));
+            for (x, y) in [(last, a), (last, b), (a, j), (b, j)] {
+                d.link(x, y);
+            }
+            last = j;
+        }
+        let g = d.groups();
+        assert!(g[0].truncated && g[0].paths.len() == MAX_VARIANTS);
+        d.unticked.insert(g[0].paths[0].clone());
+        assert_eq!(d.apply_ticks(), 0);
+    }
+}

@@ -1,0 +1,923 @@
+//! The window: bars, panels, shortcuts, undo and saving. The two stages draw
+//! themselves in `canvas` and `review`.
+
+use crate::audio::{Audio, Sound};
+use crate::fonts::{self, Fonts};
+use crate::model::{Doc, Group, Id, Mark, Node, Stage};
+use crate::store::{Settings, Store};
+use crate::theme::{self, Theme, alpha};
+use crate::{canvas, review};
+use egui::text::{LayoutJob, TextFormat};
+use egui::{
+    Align2, Color32, Context, Key, KeyboardShortcut, Modifiers, Rect, Sense, Stroke, StrokeKind, Ui, Vec2, vec2,
+};
+use std::collections::{BTreeSet, HashMap};
+use std::rc::Rc;
+use std::sync::mpsc;
+use std::time::Duration;
+
+const ANIMATION: f64 = 0.30;
+const SAVE_AFTER: f64 = 0.7;
+
+pub struct App {
+    pub doc: Doc,
+    pub name: String,
+    pub store: Store,
+    pub settings: Settings,
+    pub theme: Rc<Theme>,
+    themes: Vec<Rc<Theme>>,
+    fonts: Fonts,
+    font_search: String,
+    audio: Option<Audio>,
+    pub grain: egui::TextureHandle,
+    pub canvas: canvas::State,
+    pub review: review::State,
+    /// Where each sentence sits in review, for cards to fly to and from.
+    pub sentence_rects: HashMap<Id, Rect>,
+    /// When the last click or clack began.
+    anim: Option<f64>,
+    undo: Vec<Doc>,
+    redo: Vec<Doc>,
+    rev: u64,
+    groups: (u64, Rc<Vec<Group>>),
+    dirty_at: Option<f64>,
+    settings_dirty: bool,
+    saver: Saver,
+    toast: Option<Toast>,
+    show_shelf: bool,
+    show_look: bool,
+    show_help: bool,
+    pieces: Vec<(String, String)>,
+}
+
+struct Toast {
+    text: String,
+    until: f64,
+    undo: bool,
+}
+
+/// Writes files on another thread, in order, so saving never drops a frame.
+struct Saver {
+    send: mpsc::Sender<Job>,
+    errors: mpsc::Receiver<String>,
+}
+
+enum Job {
+    Doc(String, Box<Doc>),
+    Settings(Settings),
+    Flush(mpsc::Sender<()>),
+}
+
+impl Saver {
+    fn start(store: Store) -> Self {
+        let (send, recv) = mpsc::channel();
+        let (err, errors) = mpsc::channel();
+        std::thread::spawn(move || {
+            while let Ok(job) = recv.recv() {
+                let result = match job {
+                    Job::Doc(name, doc) => store.save(&name, &doc),
+                    Job::Settings(s) => store.save_settings(&s),
+                    Job::Flush(done) => {
+                        let _ = done.send(());
+                        Ok(())
+                    }
+                };
+                if let Err(e) = result {
+                    let _ = err.send(e.to_string());
+                }
+            }
+        });
+        Self { send, errors }
+    }
+
+    fn flush(&self) {
+        let (done, wait) = mpsc::channel();
+        if self.send.send(Job::Flush(done)).is_ok() {
+            let _ = wait.recv_timeout(Duration::from_secs(5));
+        }
+    }
+}
+
+fn welcome() -> Doc {
+    let mut d = Doc::new("Welcome");
+    let first = d.import(
+        "Every sentence is its own card. Drag them around until the order feels right. Then click them together.",
+        [0.0, 0.0],
+        6,
+    );
+    d.nodes.get_mut(&first[2]).unwrap().color = 1;
+    let b = d.add_variant(first[2], 6);
+    d.nodes.get_mut(&b).unwrap().text =
+        "Not sure how it ends? Give a card two endings, and choose when you read it back.".into();
+    d.add(
+        "Double-click anywhere to start a sentence. Enter adds the next one, Shift+Enter tries it another way.",
+        [680.0, 0.0],
+        3,
+    );
+    d.tidy(&|_| 116.0);
+    d
+}
+
+impl App {
+    pub fn new(ctx: &Context, store: Store, audio: Option<Audio>) -> Self {
+        let settings = store.settings();
+        let themes: Vec<Rc<Theme>> = theme::all().into_iter().map(Rc::new).collect();
+        let theme = themes.iter().find(|t| t.name == settings.theme).unwrap_or(&themes[0]).clone();
+        theme.apply(ctx);
+        ctx.set_fonts(fonts::definitions(None));
+        let pieces = store.list();
+        let opened = settings
+            .last_doc
+            .iter()
+            .chain(pieces.iter().map(|p| &p.0))
+            .find_map(|n| store.load(n).ok().map(|d| (n.clone(), d)));
+        let first_run = pieces.is_empty();
+        let (name, doc) =
+            opened.unwrap_or_else(|| (store.fresh_name(), if first_run { welcome() } else { Doc::new("Untitled") }));
+        Self {
+            saver: Saver::start(store.clone()),
+            grain: theme::grain_texture(ctx),
+            fonts: Fonts::start(ctx),
+            canvas: canvas::State::default(),
+            groups: (u64::MAX, Rc::default()),
+            review: Default::default(),
+            sentence_rects: HashMap::new(),
+            font_search: String::new(),
+            anim: None,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            rev: 0,
+            dirty_at: None,
+            settings_dirty: false,
+            toast: None,
+            show_shelf: false,
+            show_look: false,
+            show_help: false,
+            doc,
+            name,
+            store,
+            settings,
+            theme,
+            themes,
+            audio,
+            pieces,
+        }
+    }
+
+    // ---- shared helpers -------------------------------------------------
+
+    pub fn play(&self, s: Sound) {
+        if let Some(a) = &self.audio {
+            a.play(s, self.settings.volume);
+        }
+    }
+
+    pub fn groups(&mut self) -> Rc<Vec<Group>> {
+        if self.groups.0 != self.rev {
+            self.groups = (self.rev, Rc::new(self.doc.groups()));
+        }
+        self.groups.1.clone()
+    }
+
+    /// Notes that the document changed.
+    pub fn touch(&mut self) {
+        self.rev += 1;
+        // Keep an earlier deadline, or steady typing would put saving off for ever.
+        self.dirty_at.get_or_insert(f64::INFINITY);
+    }
+
+    /// Call before a change that undo should be able to take back.
+    pub fn checkpoint(&mut self) {
+        self.undo.push(self.doc.clone());
+        if self.undo.len() > 200 {
+            self.undo.remove(0);
+        }
+        self.redo.clear();
+        self.touch();
+    }
+
+    pub fn say(&mut self, ctx: &Context, text: impl Into<String>, undo: bool) {
+        let until = ctx.input(|i| i.time) + if undo { 8.0 } else { 3.5 };
+        self.toast = Some(Toast { text: text.into(), until, undo });
+    }
+
+    pub fn step_history(&mut self, back: bool) {
+        let (from, to) = if back { (&mut self.undo, &mut self.redo) } else { (&mut self.redo, &mut self.undo) };
+        let Some(mut doc) = from.pop() else { return };
+        to.push(self.doc.clone());
+        // Undoing a choice of versions means going back to making it.
+        // Anything else leaves you in the stage you are in.
+        if !(doc.stage == Stage::Review && !doc.unticked.is_empty()) {
+            doc.stage = self.doc.stage;
+        }
+        self.doc = doc;
+        self.canvas.forget_missing(&self.doc);
+        self.review = Default::default();
+        self.touch();
+    }
+
+    /// 0 at the start of a click or clack, 1 once it has settled.
+    pub fn progress(&self, ctx: &Context) -> f32 {
+        let Some(start) = self.anim.filter(|_| self.settings.motion) else { return 1.0 };
+        let t = ((ctx.input(|i| i.time) - start) / ANIMATION).clamp(0.0, 1.0) as f32;
+        if t < 1.0 {
+            ctx.request_repaint();
+        }
+        t
+    }
+
+    pub fn go(&mut self, ctx: &Context, stage: Stage) {
+        if self.doc.stage == stage {
+            return;
+        }
+        self.canvas.stop_editing(&mut self.doc);
+        if stage == Stage::Review {
+            if self.groups_now_empty() {
+                self.say(ctx, "Nothing to click together yet. Write a sentence first.", false);
+                return;
+            }
+            self.doc.unticked.clear();
+            self.review = Default::default();
+            self.play(Sound::Click);
+        } else {
+            if !self.doc.unticked.is_empty() {
+                self.checkpoint();
+                let n = self.doc.apply_ticks();
+                if n > 0 {
+                    let s = if n == 1 { "sentence" } else { "sentences" };
+                    self.say(ctx, format!("{n} {s} moved to the shelf"), true);
+                }
+                self.canvas.forget_missing(&self.doc);
+            }
+            self.play(Sound::Clack);
+        }
+        self.doc.stage = stage;
+        self.anim = Some(ctx.input(|i| i.time));
+        self.touch();
+    }
+
+    fn groups_now_empty(&mut self) -> bool {
+        self.rev += 1;
+        self.groups().is_empty()
+    }
+
+    fn next_stage(&mut self, ctx: &Context) {
+        self.go(ctx, if self.doc.stage == Stage::Write { Stage::Review } else { Stage::Write });
+    }
+
+    /// Text with its highlights and mark drawn in.
+    pub fn text_job(&self, n: &Node, size: f32, wrap: f32) -> LayoutJob {
+        let mut job = LayoutJob::default();
+        job.wrap.max_width = wrap;
+        self.append_text(&mut job, n, size, Color32::TRANSPARENT, false);
+        job
+    }
+
+    pub fn append_text(&self, job: &mut LayoutJob, n: &Node, size: f32, background: Color32, quiet: bool) {
+        let t = &self.theme;
+        let base = TextFormat {
+            font_id: fonts::text(size),
+            line_height: Some((size * 1.48).round()),
+            color: if quiet || n.mark == Mark::Cut { t.muted } else { t.text },
+            background,
+            underline: match n.mark {
+                Mark::Keep => Stroke::new((size / 11.0).max(1.0), t.green),
+                Mark::Rework => Stroke::new((size / 11.0).max(1.0), t.orange),
+                _ => Stroke::NONE,
+            },
+            strikethrough: if n.mark == Mark::Cut { Stroke::new((size / 13.0).max(1.0), t.red) } else { Stroke::NONE },
+            ..Default::default()
+        };
+        let lit = TextFormat { background: t.marker(), ..base.clone() };
+        if n.text.is_empty() {
+            job.append("", 0.0, base);
+            return;
+        }
+        let at = |c| crate::model::byte_at(&n.text, c);
+        let mut from = 0;
+        for h in &n.highlights {
+            let (a, b) = (at(h.start), at(h.end));
+            if a > from {
+                job.append(&n.text[from..a], 0.0, base.clone());
+            }
+            if b > a.max(from) {
+                job.append(&n.text[a.max(from)..b], 0.0, lit.clone());
+            }
+            from = b.max(from);
+        }
+        if from < n.text.len() {
+            job.append(&n.text[from..], 0.0, base);
+        }
+    }
+
+    pub fn paint_card(&self, p: &egui::Painter, rect: Rect, fill: Color32, zoom: f32, selected: bool) {
+        let t = &self.theme;
+        let r = (7.0 * zoom).clamp(2.0, 12.0);
+        let shade = alpha(Color32::BLACK, if t.dark { 0.30 } else { 0.13 });
+        let shadow = rect.translate(vec2(1.5, 3.0) * zoom);
+        p.add(egui::epaint::RectShape::filled(shadow, r, shade).with_blur_width(5.0 * zoom));
+        p.rect_filled(rect, r, fill);
+        theme::paint_grain(p, &self.grain, rect, r, self.settings.grain * if t.dark { 0.42 } else { 0.55 });
+        let line = if selected { Stroke::new(2.0, t.accent) } else { Stroke::new(1.0, t.outline) };
+        p.rect_stroke(rect, r, line, if selected { StrokeKind::Outside } else { StrokeKind::Middle });
+    }
+
+    pub fn paint_paper(&self, p: &egui::Painter, rect: Rect) {
+        p.rect_filled(rect, 0.0, self.theme.bg);
+        theme::paint_grain(p, &self.grain, rect, 0.0, self.settings.grain * if self.theme.dark { 0.24 } else { 0.30 });
+    }
+
+    // ---- files ------------------------------------------------------------
+
+    fn save_now(&mut self) {
+        if self.dirty_at.take().is_some() {
+            let _ = self.saver.send.send(Job::Doc(self.name.clone(), Box::new(self.doc.clone())));
+        }
+        if std::mem::take(&mut self.settings_dirty) {
+            let _ = self.saver.send.send(Job::Settings(self.settings.clone()));
+        }
+    }
+
+    fn autosave(&mut self, ctx: &Context) {
+        let now = ctx.input(|i| i.time);
+        if self.dirty_at == Some(f64::INFINITY) {
+            self.dirty_at = Some(now + SAVE_AFTER);
+        }
+        let left = !ctx.input(|i| i.focused);
+        match self.dirty_at {
+            Some(at) if now >= at || left => self.save_now(),
+            Some(at) => ctx.request_repaint_after(Duration::from_secs_f64(at - now)),
+            None if self.settings_dirty && !ctx.input(|i| i.pointer.any_down()) => self.save_now(),
+            None => {}
+        }
+        if let Ok(e) = self.saver.errors.try_recv() {
+            // Keep trying: the work on screen is the only copy.
+            self.dirty_at = Some(now + 5.0);
+            self.say(ctx, format!("Couldn't save: {e}"), false);
+        }
+    }
+
+    fn open(&mut self, ctx: &Context, name: String, doc: Option<Doc>) {
+        self.canvas.stop_editing(&mut self.doc);
+        self.save_now();
+        self.saver.flush();
+        let doc = match doc.map_or_else(|| self.store.load(&name), Ok) {
+            Ok(d) => d,
+            Err(e) => return self.say(ctx, format!("Couldn't open that one: {e}"), false),
+        };
+        self.doc = doc;
+        self.settings.last_doc = Some(name.clone());
+        self.settings_dirty = true;
+        self.name = name;
+        self.undo.clear();
+        self.redo.clear();
+        self.canvas = canvas::State::default();
+        self.review = Default::default();
+        self.anim = None;
+        self.rev += 1;
+        self.pieces = self.store.list();
+    }
+
+    fn new_piece(&mut self, ctx: &Context) {
+        let name = self.store.fresh_name();
+        self.open(ctx, name, Some(Doc::new("Untitled")));
+        self.touch();
+    }
+
+    fn export(&mut self, ctx: &Context, markdown: bool) {
+        self.canvas.stop_editing(&mut self.doc);
+        let ext = if markdown { "md" } else { "txt" };
+        let clean: String = self.doc.title.chars().map(|c| if r#"/\:*?"<>|"#.contains(c) { '-' } else { c }).collect();
+        let body = self.doc.export();
+        let text = if markdown { format!("# {}\n\n{body}\n", self.doc.title) } else { format!("{body}\n") };
+        let Some(path) = rfd::FileDialog::new().set_file_name(format!("{clean}.{ext}")).save_file() else { return };
+        match std::fs::write(&path, text) {
+            Ok(()) => self.say(ctx, format!("Saved {}", path.file_name().unwrap_or_default().to_string_lossy()), false),
+            Err(e) => self.say(ctx, format!("Couldn't export: {e}"), false),
+        }
+    }
+
+    fn copy_all(&mut self, ctx: &Context) {
+        self.canvas.stop_editing(&mut self.doc);
+        ctx.copy_text(self.doc.export());
+        self.say(ctx, "Copied the text", false);
+    }
+
+    fn next_fix(&mut self, ctx: &Context) {
+        let list = self.doc.to_fix();
+        let current = self.canvas.current();
+        let next = current.and_then(|c| list.iter().position(|i| *i == c)).map_or(0, |i| (i + 1) % list.len());
+        if let Some(&id) = list.get(next) {
+            self.go(ctx, Stage::Write);
+            self.canvas.edit(&mut self.doc, id, None);
+        }
+    }
+
+    // ---- interface ----------------------------------------------------------
+
+    fn shortcuts(&mut self, ui: &mut Ui) {
+        let ctx = ui.ctx().clone();
+        let cmd = Modifiers::COMMAND;
+        let shift = cmd | Modifiers::SHIFT;
+        let hit = |m, k| ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(m, k)));
+        if hit(cmd, Key::Enter) {
+            self.next_stage(&ctx);
+        }
+        if hit(cmd, Key::J) {
+            self.next_fix(&ctx);
+        }
+        if hit(cmd, Key::N) {
+            self.new_piece(&ctx);
+        }
+        if hit(shift, Key::C) {
+            self.copy_all(&ctx);
+        }
+        // While typing, undo belongs to the text field.
+        if !ctx.egui_wants_keyboard_input() {
+            if hit(shift, Key::Z) || hit(cmd, Key::Y) {
+                self.step_history(false);
+            } else if hit(cmd, Key::Z) {
+                self.step_history(true);
+            }
+        }
+        if self.doc.stage == Stage::Write {
+            if hit(cmd, Key::L) {
+                self.tidy();
+            }
+            if hit(cmd, Key::Num9) {
+                self.canvas.fit = true;
+            }
+        }
+    }
+
+    fn tidy(&mut self) {
+        self.checkpoint();
+        let heights = self.canvas.heights.clone();
+        self.doc.tidy(&|id| heights.get(&id).copied().unwrap_or(80.0));
+        self.canvas.fit = true;
+    }
+
+    fn top_bar(&mut self, ui: &mut Ui) {
+        let ctx = ui.ctx().clone();
+        let bar = ui.max_rect();
+        ui.horizontal_centered(|ui| {
+            let shown: String = self.doc.title.chars().take(28).collect();
+            let menu = ui.menu_button(shown, |ui| self.piece_menu(ui));
+            if menu.response.clicked() {
+                self.pieces = self.store.list();
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.selectable_label(self.show_help, "Keys").clicked() {
+                    self.show_help ^= true;
+                }
+                if ui.selectable_label(self.show_look, "Look").clicked() {
+                    self.show_look ^= true;
+                }
+                let n = self.doc.shelf.len();
+                let label = if n == 0 { "Shelf".into() } else { format!("Shelf ({n})") };
+                if ui.selectable_label(self.show_shelf, label).clicked() {
+                    self.show_shelf ^= true;
+                }
+            });
+        });
+        self.stage_strip(ui, &ctx, bar);
+    }
+
+    /// The cycle: write, click, review, clack, and round again.
+    fn stage_strip(&mut self, ui: &mut Ui, ctx: &Context, bar: Rect) {
+        let t = self.theme.clone();
+        let moving = self.progress(ctx) < 1.0;
+        let review = self.doc.stage == Stage::Review;
+        let now = match (review, moving) {
+            (true, true) => 1,
+            (true, false) => 2,
+            (false, true) => 3,
+            (false, false) => 0,
+        };
+        let (step, h) = (78.0, 28.0);
+        let strip = Rect::from_center_size(bar.center(), vec2(step * 4.0, h));
+        let p = ui.painter().clone();
+        p.rect(strip, 8.0, theme::mix(t.panel, t.bg, 0.6), Stroke::new(1.0, t.outline), StrokeKind::Middle);
+        let x = ctx.animate_value_with_time(
+            egui::Id::unique("stage"),
+            now as f32,
+            if self.settings.motion { 0.12 } else { 0.0 },
+        );
+        let pill = Rect::from_min_size(strip.min + vec2(x * step, 0.0), vec2(step, h)).shrink(3.0);
+        p.rect(pill, 6.0, t.accent, Stroke::new(1.0, t.outline), StrokeKind::Middle);
+        for (i, label) in ["Write", "Click", "Review", "Clack"].into_iter().enumerate() {
+            let r = Rect::from_min_size(strip.min + vec2(i as f32 * step, 0.0), vec2(step, h));
+            let resp = ui
+                .interact(r, egui::Id::unique(("stage", i)), Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Stage: {label}")));
+            let color = if i == now {
+                t.on_accent()
+            } else if resp.hovered() {
+                t.text
+            } else {
+                t.muted
+            };
+            p.text(r.center(), Align2::CENTER_CENTER, label, egui::FontId::proportional(14.0), color);
+            if resp.clicked() {
+                self.go(ctx, if i == 1 || i == 2 { Stage::Review } else { Stage::Write });
+            }
+        }
+    }
+
+    fn piece_menu(&mut self, ui: &mut Ui) {
+        let ctx = ui.ctx().clone();
+        ui.set_min_width(260.0);
+        ui.label(egui::RichText::new("Title").small().color(self.theme.muted));
+        if ui.add(egui::TextEdit::singleline(&mut self.doc.title).desired_width(f32::INFINITY)).changed() {
+            self.touch();
+        }
+        ui.add_space(4.0);
+        if ui.button("New piece").clicked() {
+            self.new_piece(&ctx);
+            ui.close();
+        }
+        if ui.button("Copy all text").clicked() {
+            self.copy_all(&ctx);
+            ui.close();
+        }
+        if ui.button("Export as Markdown…").clicked() {
+            ui.close();
+            self.export(&ctx, true);
+        }
+        if ui.button("Export as plain text…").clicked() {
+            ui.close();
+            self.export(&ctx, false);
+        }
+        ui.separator();
+        ui.label(egui::RichText::new("Your writing").small().color(self.theme.muted));
+        let mut open = None;
+        egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
+            for (name, title) in &self.pieces {
+                let title = if *name == self.name { &self.doc.title } else { title };
+                if ui.selectable_label(*name == self.name, title).clicked() {
+                    open = Some(name.clone());
+                }
+            }
+        });
+        if let Some(name) = open {
+            if name != self.name {
+                self.open(&ctx, name, None);
+            }
+            ui.close();
+        }
+        ui.separator();
+        if ui
+            .button("Delete this piece")
+            .on_hover_text("The file moves to a \"deleted\" folder beside your writing.")
+            .clicked()
+        {
+            self.save_now();
+            self.saver.flush();
+            let old = self.name.clone();
+            if let Err(e) = self.store.retire(&old)
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                self.say(&ctx, format!("Couldn't delete: {e}"), false);
+            } else {
+                match self.store.list().into_iter().find(|p| self.store.load(&p.0).is_ok()) {
+                    Some(p) => self.open(&ctx, p.0, None),
+                    None => self.new_piece(&ctx),
+                }
+                self.say(&ctx, format!("Moved to {}", self.store.folder().join("deleted").display()), false);
+            }
+            ui.close();
+        }
+    }
+
+    fn bottom_bar(&mut self, ui: &mut Ui) {
+        let ctx = ui.ctx().clone();
+        let bar = ui.max_rect();
+        let writing = self.doc.stage == Stage::Write;
+        ui.horizontal_centered(|ui| {
+            let words = self.doc.words();
+            ui.label(
+                egui::RichText::new(format!("{words} {}", if words == 1 { "word" } else { "words" }))
+                    .color(self.theme.muted),
+            );
+            let fix = self.doc.to_fix().len();
+            if fix > 0 && ui.button(format!("{fix} to fix")).on_hover_text("Go to the next one").clicked() {
+                self.next_fix(&ctx);
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if writing {
+                    if ui.button("Tidy").on_hover_text("Line the paragraphs up in columns").clicked() {
+                        self.tidy();
+                    }
+                    if ui.button("Show all").clicked() {
+                        self.canvas.fit = true;
+                    }
+                } else if ui
+                    .button("Copy text")
+                    .on_hover_text("Ticked versions, without the sentences you marked cut")
+                    .clicked()
+                {
+                    self.copy_all(&ctx);
+                }
+            });
+        });
+        let t = self.theme.clone();
+        let base = Rect::from_center_size(bar.center(), vec2(176.0, 34.0));
+        let resp =
+            ui.interact(base, egui::Id::unique("go"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+        let word = if writing { "Click" } else { "Clack" };
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{word} now")));
+        let down = if resp.is_pointer_button_down_on() { 2.0 } else { 0.0 };
+        let p = ui.painter();
+        p.rect_filled(base.translate(vec2(0.0, 3.0)), 8.0, t.outline);
+        let r = base.translate(vec2(0.0, down));
+        let fill = if resp.hovered() { theme::mix(t.accent, Color32::WHITE, 0.12) } else { t.accent };
+        p.rect_filled(r, 8.0, fill);
+        theme::paint_grain(p, &self.grain, r, 8.0, self.settings.grain * 0.5);
+        p.rect_stroke(r, 8.0, Stroke::new(1.0, t.outline), StrokeKind::Middle);
+        let keys = ctx.format_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::Enter));
+        let mut job = LayoutJob::default();
+        let ink = t.on_accent();
+        job.append(word, 0.0, TextFormat::simple(egui::FontId::proportional(17.0), ink));
+        job.append(
+            &keys,
+            10.0,
+            TextFormat { valign: egui::Align::Center, ..TextFormat::simple(egui::FontId::proportional(12.0), ink) },
+        );
+        let g = p.layout_job(job);
+        p.galley(r.center() - g.size() / 2.0, g, ink);
+        if resp.clicked() {
+            self.next_stage(&ctx);
+        }
+    }
+
+    fn look_window(&mut self, ctx: &Context) {
+        let mut open = self.show_look;
+        let themes = self.themes.clone();
+        panel(ctx, "Look", &mut open, 290.0, |ui| {
+            ui.label("Theme");
+            egui::ScrollArea::vertical().id_salt("themes").max_height(232.0).show(ui, |ui| {
+                for t in &themes {
+                    let on = t.name == self.theme.name;
+                    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::click());
+                    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, on, t.name));
+                    let edge =
+                        if on { Stroke::new(2.0, self.theme.accent) } else { Stroke::new(1.0, self.theme.outline) };
+                    ui.painter().rect(r.shrink(2.0), 6.0, t.bg, edge, StrokeKind::Middle);
+                    ui.painter().text(
+                        r.left_center() + vec2(12.0, 0.0),
+                        Align2::LEFT_CENTER,
+                        t.name,
+                        egui::FontId::proportional(14.0),
+                        t.text,
+                    );
+                    for (i, c) in [t.cards[0], t.cards[1], t.cards[2], t.accent].into_iter().enumerate() {
+                        let at = r.right_center() - vec2(14.0 + (3 - i) as f32 * 15.0, 0.0);
+                        ui.painter().circle(at, 5.5, c, Stroke::new(1.0, t.outline));
+                    }
+                    if resp.clicked() && !on {
+                        self.theme = t.clone();
+                        self.settings.theme = t.name.into();
+                        self.settings_dirty = true;
+                        t.apply(ctx);
+                    }
+                }
+            });
+            ui.separator();
+            ui.label(format!("Font: {}", self.settings.font));
+            let hint = if self.fonts.loading() { "Finding your fonts…" } else { "Search your fonts" };
+            ui.add(egui::TextEdit::singleline(&mut self.font_search).hint_text(hint).desired_width(f32::INFINITY));
+            let find = self.font_search.to_lowercase();
+            let names: Vec<String> =
+                self.fonts.names.iter().filter(|n| n.to_lowercase().contains(&find)).cloned().collect();
+            let mut pick = None;
+            egui::ScrollArea::vertical().id_salt("fonts").max_height(120.0).auto_shrink([false, true]).show_rows(
+                ui,
+                24.0,
+                names.len(),
+                |ui, rows| {
+                    for n in &names[rows] {
+                        if ui.selectable_label(*n == self.settings.font, n).clicked() {
+                            pick = Some(n.clone());
+                        }
+                    }
+                },
+            );
+            if let Some(n) = pick {
+                if self.fonts.apply(ctx, &n) {
+                    self.settings.font = n;
+                } else {
+                    self.settings.font = fonts::DEFAULT.into();
+                    self.say(ctx, format!("{n} can't be drawn here, so this is Lora"), false);
+                }
+                self.settings_dirty = true;
+            }
+            ui.separator();
+            let s = &mut self.settings;
+            let mut changed = false;
+            egui::Grid::new("sliders").num_columns(2).show(ui, |ui| {
+                for (label, value, range) in [
+                    ("Text size", &mut s.font_size, 12.0..=28.0),
+                    ("Grain", &mut s.grain, 0.0..=1.0),
+                    ("Sound", &mut s.volume, 0.0..=1.0),
+                ] {
+                    ui.label(label);
+                    let r = ui.add(egui::Slider::new(value, range).show_value(false));
+                    changed |= r.changed();
+                    if label == "Sound"
+                        && (r.drag_stopped() || r.clicked())
+                        && let Some(a) = &self.audio
+                    {
+                        a.play(Sound::Click, *value);
+                    }
+                    ui.end_row();
+                }
+            });
+            changed |= ui.checkbox(&mut s.motion, "Animate click and clack").changed();
+            self.settings_dirty |= changed;
+        });
+        self.show_look = open;
+    }
+
+    fn shelf_window(&mut self, ctx: &Context) {
+        let mut open = self.show_shelf;
+        panel(ctx, "Shelf", &mut open, 300.0, |ui| {
+            if self.doc.shelf.is_empty() {
+                ui.label(
+                    egui::RichText::new("Deleted sentences and the versions you don't keep wait here.")
+                        .color(self.theme.muted),
+                );
+                return;
+            }
+            let mut back = None;
+            egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+                for (i, s) in self.doc.shelf.iter().enumerate().rev() {
+                    egui::Frame::new()
+                        .fill(self.theme.card(s.node.color))
+                        .stroke(Stroke::new(1.0, self.theme.outline))
+                        .corner_radius(6)
+                        .inner_margin(10)
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(egui::RichText::new(&s.node.text).font(fonts::text(14.0)));
+                            if ui.button("Put back").clicked() {
+                                back = Some(i);
+                            }
+                        });
+                }
+            });
+            ui.separator();
+            ui.horizontal(|ui| {
+                if ui.button("Put all back").clicked() {
+                    self.checkpoint();
+                    while self.doc.unshelve(0).is_some() {}
+                }
+                if ui.button("Empty shelf").clicked() {
+                    self.checkpoint();
+                    self.doc.shelf.clear();
+                    self.say(ctx, "Shelf emptied", true);
+                }
+            });
+            if let Some(i) = back {
+                self.checkpoint();
+                if let Some(id) = self.doc.unshelve(i) {
+                    self.canvas.select(id);
+                }
+            }
+        });
+        self.show_shelf = open;
+    }
+
+    fn help_window(&mut self, ctx: &Context) {
+        let mut open = self.show_help;
+        panel(ctx, "Keys", &mut open, 350.0, |ui| {
+            let c = |k| ctx.format_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, k));
+            let rows: Vec<(&str, String)> = vec![
+                ("Click or clack", c(Key::Enter)),
+                ("New sentence", "Double-click".into()),
+                ("Next sentence, or split at the cursor", "Enter".into()),
+                ("Try it another way", "Shift+Enter".into()),
+                ("Start a new paragraph", "Enter on an empty card".into()),
+                ("Move along the chain", "Tab, Shift+Tab".into()),
+                ("Link", "Drag the dot under a card".into()),
+                ("Unlink", "Click the middle of a line".into()),
+                ("Move a whole paragraph", "Drag its ¶ label".into()),
+                ("Select several", "Shift+drag, Shift+click".into()),
+                ("Next thing to fix", c(Key::J)),
+                ("Tidy, show all", format!("{}, {}", c(Key::L), c(Key::Num9))),
+                ("Review: highlight", "Drag, or double-click".into()),
+                ("Review: keep, rework, cut, clear", "1, 2, 3, 0".into()),
+                ("Review: move between sentences", "Arrow keys".into()),
+            ];
+            egui::Grid::new("keys").num_columns(2).spacing([18.0, 7.0]).show(ui, |ui| {
+                for (what, key) in rows {
+                    ui.label(egui::RichText::new(what).size(13.5));
+                    ui.label(egui::RichText::new(key).size(13.5).color(self.theme.muted));
+                    ui.end_row();
+                }
+            });
+        });
+        self.show_help = open;
+    }
+
+    fn toast(&mut self, ctx: &Context) {
+        let now = ctx.input(|i| i.time);
+        let Some(t) = self.toast.as_ref().filter(|t| t.until > now) else {
+            self.toast = None;
+            return;
+        };
+        ctx.request_repaint_after(Duration::from_secs_f64(t.until - now));
+        let (text, undo) = (t.text.clone(), t.undo);
+        let mut take_back = false;
+        egui::Area::new(egui::Id::unique("toast"))
+            .order(egui::Order::Foreground)
+            .anchor(Align2::CENTER_BOTTOM, [0.0, -72.0])
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(text);
+                        take_back = undo && ui.button("Undo").clicked();
+                    });
+                });
+            });
+        if take_back {
+            self.step_history(true);
+            self.toast = None;
+        }
+    }
+}
+
+/// A small window that opens under the top-right buttons.
+fn panel(ctx: &Context, title: &str, open: &mut bool, width: f32, add: impl FnOnce(&mut Ui)) {
+    egui::Window::new(title)
+        .open(open)
+        .resizable(false)
+        .collapsible(false)
+        .anchor(Align2::RIGHT_TOP, [-14.0, 62.0])
+        .show(ctx, |ui| {
+            ui.set_width(width);
+            add(ui);
+        });
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        if self.fonts.poll()
+            && self.settings.font != fonts::DEFAULT
+            && !self.fonts.apply(&ctx, &self.settings.font.clone())
+        {
+            let missing = std::mem::replace(&mut self.settings.font, fonts::DEFAULT.into());
+            self.say(&ctx, format!("{missing} isn't installed here, so this is Lora"), false);
+        }
+        self.shortcuts(ui);
+        let size: Vec2 = ctx.content_rect().size();
+        if (size - Vec2::from(self.settings.window)).length() > 1.0 && size.x > 100.0 {
+            self.settings.window = size.into();
+            self.settings_dirty = true;
+        }
+        let bar = egui::Frame::new().fill(self.theme.panel).inner_margin(egui::Margin::symmetric(14, 0));
+        let edge = Stroke::new(1.0, self.theme.outline);
+        let top = egui::Panel::top("top")
+            .exact_size(48.0)
+            .frame(bar)
+            .show_separator_line(false)
+            .show(ui, |ui| self.top_bar(ui));
+        let low = egui::Panel::bottom("bottom")
+            .exact_size(56.0)
+            .frame(bar)
+            .show_separator_line(false)
+            .show(ui, |ui| self.bottom_bar(ui));
+        egui::CentralPanel::no_frame().show(ui, |ui| match self.doc.stage {
+            Stage::Write => canvas::show(self, ui),
+            Stage::Review => review::show(self, ui),
+        });
+        let p = ui.painter();
+        p.hline(top.response.rect.x_range(), top.response.rect.bottom(), edge);
+        p.hline(low.response.rect.x_range(), low.response.rect.top(), edge);
+        if self.show_look {
+            self.look_window(&ctx);
+        }
+        if self.show_shelf {
+            self.shelf_window(&ctx);
+        }
+        if self.show_help {
+            self.help_window(&ctx);
+        }
+        self.toast(&ctx);
+        self.autosave(&ctx);
+    }
+
+    fn on_exit(&mut self) {
+        self.canvas.stop_editing(&mut self.doc);
+        self.settings.last_doc = Some(self.name.clone());
+        self.settings_dirty = true;
+        self.save_now();
+        self.saver.flush();
+    }
+}
+
+/// Ids that are still in the document.
+pub fn alive(doc: &Doc, ids: &BTreeSet<Id>) -> BTreeSet<Id> {
+    ids.iter().copied().filter(|i| doc.nodes.contains_key(i)).collect()
+}
