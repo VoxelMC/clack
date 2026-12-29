@@ -21,7 +21,7 @@ jobs:
             ~/.cargo/registry
             target
           key: mac-${{ hashFiles('Cargo.lock') }}
-      - run: cargo test --lib --locked
+      - run: cargo test --lib --test crash --locked
       - run: ./packaging/mac.sh
       - name: Start it and look at it
         run: |
@@ -54,7 +54,7 @@ jobs:
             ~/.cargo/registry
             target
           key: windows-${{ hashFiles('Cargo.lock') }}
-      - run: cargo test --lib --locked
+      - run: cargo test --lib --test crash --locked
       - run: cargo build --release --locked
       - uses: actions/upload-artifact@v4
         with:

@@ -53,6 +53,10 @@ impl Store {
         &self.root
     }
 
+    pub fn crashes(&self) -> PathBuf {
+        self.root.join("crashes")
+    }
+
     fn doc_path(&self, name: &str) -> PathBuf {
         self.root.join("writing").join(format!("{name}.json"))
     }
@@ -91,9 +95,7 @@ impl Store {
     }
 
     pub fn load(&self, name: &str) -> io::Result<Doc> {
-        let mut doc: Doc = serde_json::from_slice(&fs::read(self.doc_path(name))?)?;
-        doc.repair();
-        Ok(doc)
+        read_file(&self.doc_path(name))
     }
 
     pub fn save(&self, name: &str, doc: &Doc) -> io::Result<()> {
@@ -111,6 +113,19 @@ impl Store {
         let base = stamp();
         (0..).map(|i| format!("{}", base + i)).find(|n| !self.doc_path(n).exists()).unwrap()
     }
+}
+
+/// Reads a piece from anywhere, such as a `.clack` file someone sent.
+pub fn read_file(path: &Path) -> io::Result<Doc> {
+    let mut doc: Doc = serde_json::from_slice(&fs::read(path)?)?;
+    doc.repair();
+    Ok(doc)
+}
+
+/// Writes a whole piece to a file the user chose. Straight to that path, since
+/// a temporary file beside it could need permission, or clash with theirs.
+pub fn save_file(path: &Path, doc: &Doc) -> io::Result<()> {
+    fs::write(path, serde_json::to_vec_pretty(doc)?)
 }
 
 fn stamp() -> u128 {

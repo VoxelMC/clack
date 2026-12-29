@@ -311,6 +311,100 @@ fn a_paragraph_has_a_menu_and_a_cross() {
 }
 
 #[test]
+fn a_piece_saves_to_a_file_and_opens_again() {
+    let dir = folder();
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("City essay.clack");
+    let (mut h, store) = with(fan());
+    settle(&mut h);
+    h.get_by_label("Click paragraph 1").click();
+    settle(&mut h);
+    h.get_by_label("Remove paragraph 2").click();
+    settle(&mut h);
+    let ctx = h.ctx.clone();
+    h.state_mut().save_copy(&ctx, &file);
+    let saved = h.state().doc.clone();
+    let bytes = std::fs::read(&file).unwrap();
+    // It opens on another computer, as a piece of its own.
+    let (mut other, _) = with(Doc::new("Mine"));
+    let ctx = other.ctx.clone();
+    other.state_mut().open_copy(&ctx, &file);
+    settle(&mut other);
+    assert_eq!(other.state().doc, saved);
+    assert_eq!((saved.clicked.len(), saved.shelf.len()), (5, 2));
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    assert_eq!(other.state().store.list().len(), 2);
+    assert_eq!(std::fs::read(&file).unwrap(), bytes);
+    // Something else entirely changes nothing.
+    std::fs::write(dir.join("bad.clack"), "{ nope").unwrap();
+    let ctx = h.ctx.clone();
+    h.state_mut().open_copy(&ctx, &dir.join("bad.clack"));
+    h.run_steps(3);
+    h.get_by_label("That isn't a Clack file, or it's damaged");
+    assert_eq!((h.state().doc.clone(), store.list().len()), (saved, 1));
+    h.get_by_label("City essay").click();
+    settle(&mut h);
+    shot(&mut h, "piece-menu");
+    h.get_by_label("Show crash files");
+}
+
+#[test]
+fn left_drag_selects_and_right_drag_pans() {
+    let (mut h, _) = with(fan());
+    settle(&mut h);
+    let card = |h: &Harness<'_, App>, id| h.state().canvas.card_rect(&h.state().doc, id);
+    // Around the first paragraph's bottom card, holding the button down.
+    let (a, b) = (card(&h, 3).left_top() - vec2(30.0, 12.0), card(&h, 3).right_bottom() + vec2(30.0, 30.0));
+    h.event(Event::PointerMoved(a));
+    button(&mut h, a, true);
+    for i in 1..=5 {
+        h.event(Event::PointerMoved(a + (b - a) * (i as f32 / 5.0)));
+        h.step();
+    }
+    shot(&mut h, "marquee");
+    button(&mut h, b, false);
+    h.run_steps(3);
+    let pan = h.state().canvas.pan;
+    // The selection moves as one, and nothing else does.
+    let was = h.state().doc.clone();
+    let at = card(&h, 3).center();
+    drag(&mut h, at, at + vec2(0.0, 50.0));
+    let moved: Vec<u64> =
+        was.nodes.keys().copied().filter(|i| h.state().doc.nodes[i].pos != was.nodes[i].pos).collect();
+    assert_eq!((moved, h.state().canvas.pan), (vec![3], pan));
+
+    // The right button pans, even from on top of a card or a paragraph.
+    h.get_by_label("Click paragraph 2").click();
+    settle(&mut h);
+    let on_text = h.state().sentence_rects[&6].center();
+    let on_label = h.get_by_label("¶ 2 · 13 words").rect().center();
+    for start in [card(&h, 4).center(), on_text, on_label, pos2(600.0, 700.0)] {
+        let (was, pan) = (h.state().doc.clone(), h.state().canvas.pan);
+        let press = |pos, pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Secondary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        let end = start + vec2(40.0, -30.0);
+        let moves = [start + vec2(20.0, 10.0), end].map(Event::PointerMoved);
+        let first = [Event::PointerMoved(start), press(start, true)];
+        for e in first.into_iter().chain(moves).chain([press(end, false)]) {
+            h.event(e);
+            h.step();
+        }
+        h.run_steps(5);
+        let by = h.state().canvas.pan - pan;
+        assert!((by - vec2(40.0, -30.0)).length() < 1.0, "{by:?} from {start:?}");
+        assert_eq!(h.state().doc, was);
+        assert!(h.query_by_label("Duplicate").is_none() && h.query_by_label("Try it another way").is_none());
+        // Back again, so the next one starts in the same place.
+        h.state_mut().canvas.pan = pan;
+        h.run_steps(2);
+    }
+}
+
+#[test]
 fn the_cross_removes_a_card() {
     let (mut h, _) = with(fan());
     settle(&mut h);

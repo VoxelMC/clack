@@ -15,7 +15,9 @@ The × in a card's corner removes it and joins up what's on either side. Removed
 
 A paragraph has a × of its own, which moves all of it to the Shelf. The … beside it, or a right-click, opens a menu to copy its text, duplicate it, join it onto the paragraph before, recolour it, tidy its cards, clear its marks or unlink its sentences.
 
-Paragraphs read left to right across the canvas, then top to bottom. The ¶ numbers show the order. A card with no links stays out of the text unless you right-click it and choose "Use as its own paragraph". Copied and exported text leaves out sentences marked cut. All the shortcuts are under **Keys**.
+Paragraphs read left to right across the canvas, then top to bottom. The ¶ numbers show the order. A card with no links stays out of the text unless you right-click it and choose "Use as its own paragraph". Copied and exported text leaves out sentences marked cut.
+
+Drag on empty canvas to select several cards, holding Shift to add to what's selected. Drag with the right button to move around, or just scroll. All the shortcuts are under **Keys**.
 
 ## Install
 
@@ -35,6 +37,12 @@ Everything stays on your computer and saves as you type. Each piece is a JSON fi
 
 Deleted pieces move to a `deleted` folder beside it.
 
+To back a piece up, move it to another computer or share it, choose **Save a copy…** from the title menu (⌘S). You get one `.clack` file with everything in it: cards, links, marks and the Shelf. **Open a file…** (⌘O) adds one to your writing as a new piece and leaves the file as it was.
+
+## If it crashes
+
+Clack saves a text file with the error, where in the code it happened, your system, and your last 30 actions, such as "Click paragraph". It hides anything the error quotes, so your writing stays out of it. Nothing is sent anywhere. **Show crash files** in the title menu opens the folder, `crashes`, which keeps the newest 20.
+
 ## Build it yourself
 
 Install [Rust](https://rustup.rs), then run `cargo run --release`. On Linux you also need `libasound2-dev`. `./packaging/mac.sh` makes the Mac disk image.
@@ -50,5 +58,6 @@ Install [Rust](https://rustup.rs), then run `cargo run --release`. On Linux you 
 | `src/theme.rs` | Colours and grain |
 | `src/audio.rs` | The click and clack sounds, made in code |
 | `src/fonts.rs`, `src/store.rs` | System fonts, files |
+| `src/crash.rs` | Crash files |
 
 Lora is included under the SIL Open Font License (`assets/Lora-OFL.txt`).

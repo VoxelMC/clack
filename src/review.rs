@@ -138,7 +138,7 @@ pub fn show(app: &mut App, ui: &mut Ui, sheets: &[Sheet]) {
 fn sheet(app: &mut App, ui: &mut Ui, s: &Sheet, rects: &mut HashMap<Id, Rect>) {
     let (th, z) = (app.theme.clone(), app.canvas.zoom);
     let resp = ui.interact(s.rect, egui::Id::unique(("sheet", s.root)), Sense::click_and_drag());
-    if resp.clicked() || resp.drag_started() {
+    if resp.clicked() || resp.drag_started_by(PointerButton::Primary) {
         app.canvas.pick_sheet(s.root);
         app.review.selected = None;
     }

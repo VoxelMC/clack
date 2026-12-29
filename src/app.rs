@@ -2,9 +2,10 @@
 //! `canvas`, and clicked paragraphs in `review`.
 
 use crate::audio::{Audio, Sound};
+use crate::crash::{self, note};
 use crate::fonts::{self, Fonts};
 use crate::model::{Doc, Group, Id, Mark, Node};
-use crate::store::{Settings, Store};
+use crate::store::{self, Settings, Store};
 use crate::theme::{self, Theme, alpha};
 use crate::{canvas, review};
 use egui::text::{LayoutJob, TextFormat};
@@ -214,6 +215,7 @@ impl App {
     }
 
     pub fn step_history(&mut self, back: bool) {
+        note(if back { "Undo" } else { "Redo" });
         let (from, to) = if back { (&mut self.undo, &mut self.redo) } else { (&mut self.redo, &mut self.undo) };
         let Some(doc) = from.pop() else { return };
         to.push(self.doc.clone());
@@ -256,6 +258,10 @@ impl App {
 
     /// Clicks (`on`) or clacks the paragraph that holds a sentence, or all.
     pub fn turn(&mut self, ctx: &Context, which: Option<Id>, on: bool) {
+        let (word, n) = (if on { "Click" } else { "Clack" }, self.doc.nodes.len());
+        note(
+            which.map_or(format!("{word} all, {n} sentences"), |id| format!("{word} paragraph of {id}, {n} sentences")),
+        );
         self.canvas.stop_editing(&mut self.doc);
         self.touch();
         let groups = self.groups();
@@ -445,6 +451,7 @@ impl App {
     }
 
     fn open(&mut self, ctx: &Context, name: String, doc: Option<Doc>) {
+        note("Open a piece");
         self.canvas.stop_editing(&mut self.doc);
         self.save_now();
         self.saver.flush();
@@ -471,16 +478,62 @@ impl App {
         self.touch();
     }
 
+    /// The title, without what file names can't hold.
+    fn file_title(&self) -> String {
+        self.doc.title.chars().map(|c| if r#"/\:*?"<>|"#.contains(c) { '-' } else { c }).collect()
+    }
+
     fn export(&mut self, ctx: &Context, markdown: bool) {
         self.canvas.stop_editing(&mut self.doc);
         let ext = if markdown { "md" } else { "txt" };
-        let clean: String = self.doc.title.chars().map(|c| if r#"/\:*?"<>|"#.contains(c) { '-' } else { c }).collect();
+        let clean = self.file_title();
         let body = self.doc.export();
         let text = if markdown { format!("# {}\n\n{body}\n", self.doc.title) } else { format!("{body}\n") };
         let Some(path) = rfd::FileDialog::new().set_file_name(format!("{clean}.{ext}")).save_file() else { return };
         match std::fs::write(&path, text) {
             Ok(()) => self.say(ctx, format!("Saved {}", path.file_name().unwrap_or_default().to_string_lossy()), false),
             Err(e) => self.say(ctx, format!("Couldn't export: {e}"), false),
+        }
+    }
+
+    /// Saves everything, not just the text: cards, links, marks and the shelf.
+    pub fn save_copy(&mut self, ctx: &Context, path: &std::path::Path) {
+        self.canvas.stop_editing(&mut self.doc);
+        note("Save a copy");
+        match store::save_file(path, &self.doc) {
+            Ok(()) => self.say(ctx, format!("Saved {}", path.file_name().unwrap_or_default().to_string_lossy()), false),
+            Err(e) => self.say(ctx, format!("Couldn't save a copy: {e}"), false),
+        }
+    }
+
+    /// Adds a saved file to your writing as a new piece. The file is not touched.
+    pub fn open_copy(&mut self, ctx: &Context, path: &std::path::Path) {
+        note("Open a file");
+        match store::read_file(path) {
+            Ok(doc) => {
+                let name = self.store.fresh_name();
+                self.open(ctx, name, Some(doc));
+                self.canvas.fit = true;
+                self.touch();
+                self.say(ctx, "Added to your writing", false);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData || e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                self.say(ctx, "That isn't a Clack file, or it's damaged", false)
+            }
+            Err(e) => self.say(ctx, format!("Couldn't open that file: {e}"), false),
+        }
+    }
+
+    fn ask_save_copy(&mut self, ctx: &Context) {
+        let ask = rfd::FileDialog::new().add_filter("Clack", &["clack"]);
+        if let Some(path) = ask.set_file_name(format!("{}.clack", self.file_title())).save_file() {
+            self.save_copy(ctx, &path);
+        }
+    }
+
+    fn ask_open_copy(&mut self, ctx: &Context) {
+        if let Some(path) = rfd::FileDialog::new().add_filter("Clack", &["clack"]).pick_file() {
+            self.open_copy(ctx, &path);
         }
     }
 
@@ -519,6 +572,12 @@ impl App {
         }
         if hit(cmd, Key::N) {
             self.new_piece(&ctx);
+        }
+        if hit(cmd, Key::S) {
+            self.ask_save_copy(&ctx);
+        }
+        if hit(cmd, Key::O) {
+            self.ask_open_copy(&ctx);
         }
         if hit(shift, Key::C) {
             self.copy_all(&ctx);
@@ -620,7 +679,7 @@ impl App {
 
     fn piece_menu(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
-        ui.set_min_width(260.0);
+        ui.set_width(260.0);
         ui.label(egui::RichText::new("Title").small().color(self.theme.muted));
         if ui.add(egui::TextEdit::singleline(&mut self.doc.title).desired_width(f32::INFINITY)).changed() {
             self.touch();
@@ -630,6 +689,16 @@ impl App {
             self.new_piece(&ctx);
             ui.close();
         }
+        if ui.button("Open a file…").on_hover_text("Add a .clack file to your writing").clicked() {
+            ui.close();
+            self.ask_open_copy(&ctx);
+        }
+        let about = "One .clack file with everything: cards, links, marks and the shelf";
+        if ui.button("Save a copy…").on_hover_text(about).clicked() {
+            ui.close();
+            self.ask_save_copy(&ctx);
+        }
+        ui.separator();
         if ui.button("Copy all text").clicked() {
             self.copy_all(&ctx);
             ui.close();
@@ -660,6 +729,12 @@ impl App {
             ui.close();
         }
         ui.separator();
+        if ui.button("Show crash files").on_hover_text("Saved here if Clack ever closes by itself").clicked() {
+            if let Err(e) = crash::open_folder(&self.store.crashes()) {
+                self.say(&ctx, format!("Couldn't open {}: {e}", self.store.crashes().display()), false);
+            }
+            ui.close();
+        }
         if ui
             .button("Delete this piece")
             .on_hover_text("The file moves to a \"deleted\" folder beside your writing.")
@@ -917,8 +992,10 @@ impl App {
                 ("Move a whole paragraph", "Drag its ¶ label".into()),
                 ("Remove a sentence or paragraph", "Click its ×, or Delete".into()),
                 ("More for a card or paragraph", "Right-click, or its … button".into()),
-                ("Select several", "Shift+drag, Shift+click".into()),
+                ("Select several", "Drag, or Shift+click".into()),
+                ("Move around", "Right-drag, or scroll".into()),
                 ("Next thing to fix", c(Key::J)),
+                ("Save a copy, open a file", format!("{}, {}", c(Key::S), c(Key::O))),
                 ("Tidy, show all", format!("{}, {}", c(Key::L), c(Key::Num9))),
                 ("In a paragraph: highlight", "Drag, or double-click".into()),
                 ("In a paragraph: keep, rework, cut, clear", "1, 2, 3, 0".into()),

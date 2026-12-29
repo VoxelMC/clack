@@ -30,7 +30,9 @@ pub struct State {
     /// The current card has not been changed since it was opened.
     untouched: bool,
     linking: Option<Id>,
-    marquee: Option<Pos2>,
+    /// Where the selection box began, and what was selected before it.
+    marquee: Option<(Pos2, BTreeSet<Id>)>,
+    panning: bool,
     glide: Option<Vec2>,
     reveal: Option<Id>,
     /// Somewhere on screen to ease over to.
@@ -55,6 +57,7 @@ impl Default for State {
             untouched: true,
             linking: None,
             marquee: None,
+            panning: false,
             glide: None,
             reveal: None,
             show: None,
@@ -186,6 +189,9 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     labels(app, ui, &sheets);
     flying(app, ui);
     marquee(app, ui, &bg);
+    if app.canvas.panning && ui.input(|i| i.pointer.is_decidedly_dragging()) {
+        ui.set_cursor_icon(CursorIcon::Grabbing);
+    }
     if let Some((root, what)) = app.canvas.para.take() {
         whole(app, ui.ctx(), root, what);
     }
@@ -211,15 +217,33 @@ pub fn show(app: &mut App, ui: &mut Ui) {
 }
 
 fn navigate(app: &mut App, ui: &Ui, bg: &egui::Response) {
-    let shift = ui.input(|i| i.modifiers.shift);
-    let c = &mut app.canvas;
-    if bg.drag_started_by(PointerButton::Primary) && shift {
-        c.marquee = bg.interact_pointer_pos();
+    if bg.drag_started_by(PointerButton::Primary)
+        && let Some(from) = ui.input(|i| i.pointer.press_origin())
+    {
+        app.canvas.stop_editing(&mut app.doc);
+        app.touch();
+        app.canvas.sheet = None;
+        app.review.selected = None;
+        let keep = if ui.input(|i| i.modifiers.shift) { app.canvas.selected.clone() } else { BTreeSet::new() };
+        app.canvas.marquee = Some((from, keep));
     }
-    if bg.dragged() && c.marquee.is_none() {
-        c.pan += bg.drag_delta();
+    // The right button pans from anywhere, cards included. A press that stays
+    // put is still a click, which opens a menu. Leave the menus' own alone.
+    let grips = [PointerButton::Secondary, PointerButton::Middle];
+    let (pressed, held, moving, at, by) = ui.input(|i| {
+        let p = &i.pointer;
+        let pressed = grips.iter().any(|b| p.button_pressed(*b));
+        let held = grips.iter().any(|b| p.button_down(*b));
+        (pressed, held, p.is_decidedly_dragging(), p.interact_pos(), p.delta())
+    });
+    let c = &mut app.canvas;
+    if pressed {
+        c.panning = at.is_some_and(|p| c.rect.contains(p) && ui.ctx().layer_id_at(p) == Some(ui.layer_id()));
+    }
+    c.panning &= held;
+    if c.panning && moving {
+        c.pan += by;
         c.glide = None;
-        ui.set_cursor_icon(CursorIcon::Grabbing);
     }
     if ui.rect_contains_pointer(c.rect) {
         let (scroll, zoom, at) = ui.input(|i| (i.smooth_scroll_delta(), i.zoom_delta(), i.pointer.hover_pos()));
@@ -582,10 +606,10 @@ fn labels(app: &mut App, ui: &mut Ui, sheets: &[Sheet]) {
         let resp = resp.on_hover_cursor(CursorIcon::Grab);
         let color = if resp.hovered() { th.text } else { th.muted };
         ui.painter().galley_with_override_text_color(at, gal, color);
-        if resp.drag_started() {
+        if resp.drag_started_by(PointerButton::Primary) {
             app.checkpoint();
         }
-        if resp.drag_started() || resp.clicked() {
+        if resp.drag_started_by(PointerButton::Primary) || resp.clicked() {
             app.canvas.stop_editing(&mut app.doc);
             app.review.selected = None;
             if sheet.is_some() {
@@ -594,7 +618,7 @@ fn labels(app: &mut App, ui: &mut Ui, sheets: &[Sheet]) {
                 app.canvas.selected = alive(&app.doc, &g.nodes);
             }
         }
-        if resp.dragged() {
+        if resp.dragged_by(PointerButton::Primary) {
             shift(app, &g.nodes, resp.drag_delta());
         }
 
@@ -662,7 +686,7 @@ fn cross(p: &egui::Painter, at: Pos2, x: f32, ink: Color32) {
 }
 
 /// Things to do with a whole paragraph.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub enum Para {
     Turn,
     Copy,
@@ -731,6 +755,7 @@ fn swatches(ui: &mut Ui, th: &crate::theme::Theme, now: Option<u8>) -> Option<u8
 }
 
 fn whole(app: &mut App, ctx: &Context, root: Id, what: Para) {
+    crate::crash::note(format!("Paragraph {root}: {what:?}"));
     app.canvas.stop_editing(&mut app.doc);
     app.touch();
     let groups = app.groups();
@@ -824,6 +849,7 @@ pub fn shift(app: &mut App, ids: &BTreeSet<Id>, by: Vec2) {
     app.touch();
 }
 
+#[derive(Debug)]
 enum Act {
     Edit(Id, usize),
     Toggle(Id),
@@ -964,7 +990,7 @@ fn cards(app: &mut App, ui: &mut Ui, sheets: &[Sheet]) {
                 Sense::click_and_drag(),
             );
             c.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Link from this card"));
-            let hot = c.hovered() || c.dragged();
+            let hot = c.hovered() || c.dragged_by(PointerButton::Primary);
             if hot || pointer.is_some_and(|q| r.expand(16.0).contains(q)) {
                 p.circle(
                     r.center_bottom(),
@@ -973,16 +999,16 @@ fn cards(app: &mut App, ui: &mut Ui, sheets: &[Sheet]) {
                     Stroke::new(1.0, th.outline),
                 );
             }
-            if c.drag_started() {
+            if c.drag_started_by(PointerButton::Primary) {
                 app.canvas.stop_editing(&mut app.doc);
                 app.canvas.linking = Some(id);
             }
             if let Some(q) = c.interact_pointer_pos().or(pointer) {
-                if c.dragged() {
+                if c.dragged_by(PointerButton::Primary) {
                     let end = target.map_or(q, |t| app.canvas.card_rect(&app.doc, t).center_top());
                     wire(ui, curve(r.center_bottom(), end), Stroke::new(2.0, th.accent));
                 }
-                if c.drag_stopped() {
+                if c.drag_stopped_by(PointerButton::Primary) {
                     let blocked = target.is_none() && sheets.iter().any(|s| s.rect.contains(q));
                     act = Some(if blocked { Act::Refuse } else { Act::Link(id, q) });
                 }
@@ -998,6 +1024,7 @@ fn cards(app: &mut App, ui: &mut Ui, sheets: &[Sheet]) {
 }
 
 fn perform(app: &mut App, ui: &Ui, act: Act, target: Option<Id>) {
+    crate::crash::note(format!("Card: {act:?}, target {target:?}"));
     match act {
         Act::Edit(id, at) => app.canvas.edit(&mut app.doc, id, Some(at)),
         Act::Toggle(id) => {
@@ -1225,6 +1252,7 @@ fn take_paste(ui: &Ui, want: impl Fn(&str) -> bool) -> Option<String> {
 }
 
 fn paste(app: &mut App, ui: &Ui, text: &str, at: [f32; 2]) {
+    crate::crash::note(format!("Pasted {} characters", text.chars().count()));
     let ids = app.doc.import(text, at, HUES);
     app.canvas.selected = ids.iter().copied().collect();
     // The guessed heights are close; the measured ones line up properly.
@@ -1285,13 +1313,13 @@ fn canvas_keys(app: &mut App, ui: &Ui) {
 }
 
 fn marquee(app: &mut App, ui: &Ui, bg: &egui::Response) {
-    let Some(from) = app.canvas.marquee else { return };
+    let Some((from, keep)) = app.canvas.marquee.clone() else { return };
     let Some(to) = ui.input(|i| i.pointer.latest_pos()) else { return };
     let r = Rect::from_two_pos(from, to);
     let t = &app.theme;
     ui.painter().rect(r, 3.0, alpha(t.accent, 0.12), Stroke::new(1.0, t.accent), StrokeKind::Middle);
     let caught = |i: &Id| !app.doc.clicked.contains(i) && app.canvas.card_rect(&app.doc, *i).intersects(r);
-    app.canvas.selected = app.doc.nodes.keys().copied().filter(caught).collect();
+    app.canvas.selected = app.doc.nodes.keys().copied().filter(caught).chain(keep).collect();
     if bg.drag_stopped() || !ui.input(|i| i.pointer.any_down()) {
         app.canvas.marquee = None;
     }

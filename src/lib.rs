@@ -1,6 +1,7 @@
 pub mod app;
 pub mod audio;
 pub mod canvas;
+pub mod crash;
 pub mod fonts;
 pub mod model;
 pub mod review;

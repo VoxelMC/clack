@@ -20,7 +20,8 @@ egui_kittest = { version = "0.38", features = ["wgpu", "eframe", "snapshot"] }
 [profile.release]
 opt-level = 3
 lto = "thin"
-strip = true
+# Names stay in, so that crash files can say where things went wrong.
+strip = "debuginfo"
 
 # Debug builds draw the whole window every frame; unoptimised that is painful.
 [profile.dev]
