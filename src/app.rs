@@ -1,9 +1,9 @@
-//! The window: bars, panels, shortcuts, undo and saving. The two stages draw
-//! themselves in `canvas` and `review`.
+//! The window: bars, panels, shortcuts, undo and saving. Cards are drawn in
+//! `canvas`, and clicked paragraphs in `review`.
 
 use crate::audio::{Audio, Sound};
 use crate::fonts::{self, Fonts};
-use crate::model::{Doc, Group, Id, Mark, Node, Stage};
+use crate::model::{Doc, Group, Id, Mark, Node};
 use crate::store::{Settings, Store};
 use crate::theme::{self, Theme, alpha};
 use crate::{canvas, review};
@@ -32,10 +32,12 @@ pub struct App {
     pub grain: egui::TextureHandle,
     pub canvas: canvas::State,
     pub review: review::State,
-    /// Where each sentence sits in review, for cards to fly to and from.
+    /// Where each clicked sentence is on screen, for cards to fly to and from.
     pub sentence_rects: HashMap<Id, Rect>,
-    /// When the last click or clack began.
-    anim: Option<f64>,
+    flights: HashMap<Id, Flight>,
+    now: f64,
+    /// Set while everything is clicking (true) or clacking (false).
+    turning: Option<bool>,
     undo: Vec<Doc>,
     redo: Vec<Doc>,
     rev: u64,
@@ -48,6 +50,14 @@ pub struct App {
     show_look: bool,
     show_help: bool,
     pieces: Vec<(String, String)>,
+}
+
+/// Something on its way to a new place on the canvas.
+struct Flight {
+    start: f64,
+    from: [f32; 2],
+    /// Changing between card and sentence, not just being moved aside.
+    turn: bool,
 }
 
 struct Toast {
@@ -114,7 +124,7 @@ fn welcome() -> Doc {
         [680.0, 0.0],
         3,
     );
-    d.tidy(&|_| 116.0);
+    d.tidy(&|_| 116.0, 0.0);
     d
 }
 
@@ -143,7 +153,9 @@ impl App {
             review: Default::default(),
             sentence_rects: HashMap::new(),
             font_search: String::new(),
-            anim: None,
+            flights: HashMap::new(),
+            now: 0.0,
+            turning: None,
             undo: Vec::new(),
             redo: Vec::new(),
             rev: 0,
@@ -203,66 +215,119 @@ impl App {
 
     pub fn step_history(&mut self, back: bool) {
         let (from, to) = if back { (&mut self.undo, &mut self.redo) } else { (&mut self.redo, &mut self.undo) };
-        let Some(mut doc) = from.pop() else { return };
+        let Some(doc) = from.pop() else { return };
         to.push(self.doc.clone());
-        // Undoing a choice of versions means going back to making it.
-        // Anything else leaves you in the stage you are in.
-        if !(doc.stage == Stage::Review && !doc.unticked.is_empty()) {
-            doc.stage = self.doc.stage;
-        }
         self.doc = doc;
+        self.flights.clear();
         self.canvas.forget_missing(&self.doc);
         self.review = Default::default();
         self.touch();
     }
 
-    /// 0 at the start of a click or clack, 1 once it has settled.
-    pub fn progress(&self, ctx: &Context) -> f32 {
-        let Some(start) = self.anim.filter(|_| self.settings.motion) else { return 1.0 };
-        let t = ((ctx.input(|i| i.time) - start) / ANIMATION).clamp(0.0, 1.0) as f32;
-        if t < 1.0 {
+    /// How far through its click or clack a sentence is, from 0 to 1, and how
+    /// far on screen it still is from its place.
+    pub fn flight(&self, id: Id) -> (f32, Vec2) {
+        let (Some(f), Some(n)) = (self.flights.get(&id), self.doc.nodes.get(&id)) else { return (1.0, Vec2::ZERO) };
+        let t = ((self.now - f.start) / ANIMATION).clamp(0.0, 1.0) as f32;
+        let left = (self.canvas.to_screen(f.from) - self.canvas.to_screen(n.pos)) * (1.0 - canvas::spring(t));
+        (if f.turn { t } else { 1.0 }, left)
+    }
+
+    /// Where a sentence that is clicking or clacking set off from.
+    pub fn flight_from(&self, id: Id) -> Option<[f32; 2]> {
+        self.flights.get(&id).filter(|f| f.turn).map(|f| f.from)
+    }
+
+    fn fly(&mut self, ctx: &Context) {
+        self.now = ctx.input(|i| i.time);
+        self.flights.retain(|_, f| self.now - f.start < ANIMATION);
+        if self.flights.is_empty() {
+            self.turning = None;
+        } else {
             ctx.request_repaint();
         }
-        t
     }
 
-    pub fn go(&mut self, ctx: &Context, stage: Stage) {
-        if self.doc.stage == stage {
+    /// Nothing is left to click together.
+    fn all_clicked(&mut self) -> bool {
+        let groups = self.groups();
+        !self.doc.clicked.is_empty() && self.doc.in_text(&groups).all(|g| self.doc.is_clicked(g))
+    }
+
+    /// Clicks (`on`) or clacks the paragraph that holds a sentence, or all.
+    pub fn turn(&mut self, ctx: &Context, which: Option<Id>, on: bool) {
+        self.canvas.stop_editing(&mut self.doc);
+        self.touch();
+        let groups = self.groups();
+        if groups.is_empty() {
+            return self.say(ctx, "Nothing to click together yet. Write a sentence first.", false);
+        }
+        let chosen: Vec<Group> = match which {
+            Some(id) => groups.iter().filter(|g| g.nodes.contains(&id)).cloned().collect(),
+            None => self.doc.in_text(&groups).cloned().collect(),
+        };
+        let chosen: Vec<Group> = chosen.into_iter().filter(|g| self.doc.is_clicked(g) != on).collect();
+        if chosen.is_empty() {
             return;
         }
-        self.canvas.stop_editing(&mut self.doc);
-        if stage == Stage::Review {
-            if self.groups_now_empty() {
-                self.say(ctx, "Nothing to click together yet. Write a sentence first.", false);
-                return;
-            }
-            self.doc.unticked.clear();
-            self.review = Default::default();
-            self.play(Sound::Click);
-        } else {
-            if !self.doc.unticked.is_empty() {
-                self.checkpoint();
-                let n = self.doc.apply_ticks();
-                if n > 0 {
-                    let s = if n == 1 { "sentence" } else { "sentences" };
-                    self.say(ctx, format!("{n} {s} moved to the shelf"), true);
+        self.checkpoint();
+        let bodies = canvas::bodies(self, ctx);
+        let before: HashMap<Id, [f32; 2]> = self.doc.nodes.iter().map(|(id, n)| (*id, n.pos)).collect();
+        let mut from = before.clone();
+        let mut changed = BTreeSet::new();
+        let mut shelved = 0;
+        for g in &chosen {
+            changed.extend(&g.nodes);
+            if on {
+                self.doc.click(g);
+            } else {
+                for id in &g.nodes {
+                    if let Some(r) = self.sentence_rects.get(id) {
+                        from.insert(*id, self.canvas.to_world(r.min));
+                    }
                 }
-                self.canvas.forget_missing(&self.doc);
+                shelved += self.doc.clack(g);
             }
-            self.play(Sound::Clack);
         }
-        self.doc.stage = stage;
-        self.anim = Some(ctx.input(|i| i.time));
+        if shelved > 0 {
+            let s = if shelved == 1 { "sentence" } else { "sentences" };
+            self.say(ctx, format!("{shelved} {s} moved to the shelf"), true);
+        }
+        self.review = Default::default();
+        self.canvas.forget_missing(&self.doc);
         self.touch();
+        canvas::make_room(self, ctx, &changed, &bodies);
+        if let Some(id) = which.filter(|i| self.doc.nodes.contains_key(i)) {
+            self.canvas.pick_sheet(id);
+            canvas::bring_paragraph(self, ctx, id);
+        }
+
+        let start = ctx.input(|i| i.time);
+        self.flights.clear();
+        if self.settings.motion {
+            for (id, n) in &self.doc.nodes {
+                let turn = changed.contains(id);
+                if let Some(&from) = from.get(id).filter(|f| turn || **f != n.pos) {
+                    self.flights.insert(*id, Flight { start, from, turn });
+                }
+            }
+        }
+        self.now = start;
+        self.turning = which.is_none().then_some(on);
+        self.play(if on { Sound::Click } else { Sound::Clack });
     }
 
-    fn groups_now_empty(&mut self) -> bool {
-        self.rev += 1;
-        self.groups().is_empty()
+    fn turn_all(&mut self, ctx: &Context) {
+        let on = !self.all_clicked();
+        self.turn(ctx, None, on);
     }
 
-    fn next_stage(&mut self, ctx: &Context) {
-        self.go(ctx, if self.doc.stage == Stage::Write { Stage::Review } else { Stage::Write });
+    /// Clicks or clacks only the paragraph in hand.
+    fn turn_here(&mut self, ctx: &Context) {
+        match self.canvas.here() {
+            Some(id) => self.turn(ctx, Some(id), !self.doc.clicked.contains(&id)),
+            None => self.say(ctx, "Choose a paragraph first", false),
+        }
     }
 
     /// Text with its highlights and mark drawn in.
@@ -373,7 +438,7 @@ impl App {
         self.redo.clear();
         self.canvas = canvas::State::default();
         self.review = Default::default();
-        self.anim = None;
+        self.flights.clear();
         self.rev += 1;
         self.pieces = self.store.list();
     }
@@ -408,7 +473,9 @@ impl App {
         let current = self.canvas.current();
         let next = current.and_then(|c| list.iter().position(|i| *i == c)).map_or(0, |i| (i + 1) % list.len());
         if let Some(&id) = list.get(next) {
-            self.go(ctx, Stage::Write);
+            if self.doc.clicked.contains(&id) {
+                self.turn(ctx, Some(id), false);
+            }
             self.canvas.edit(&mut self.doc, id, None);
         }
     }
@@ -420,8 +487,10 @@ impl App {
         let cmd = Modifiers::COMMAND;
         let shift = cmd | Modifiers::SHIFT;
         let hit = |m, k| ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(m, k)));
-        if hit(cmd, Key::Enter) {
-            self.next_stage(&ctx);
+        if hit(shift, Key::Enter) {
+            self.turn_here(&ctx);
+        } else if hit(cmd, Key::Enter) {
+            self.turn_all(&ctx);
         }
         if hit(cmd, Key::J) {
             self.next_fix(&ctx);
@@ -440,20 +509,19 @@ impl App {
                 self.step_history(true);
             }
         }
-        if self.doc.stage == Stage::Write {
-            if hit(cmd, Key::L) {
-                self.tidy();
-            }
-            if hit(cmd, Key::Num9) {
-                self.canvas.fit = true;
-            }
+        if hit(cmd, Key::L) {
+            self.tidy();
+        }
+        if hit(cmd, Key::Num9) {
+            self.canvas.fit = true;
         }
     }
 
     fn tidy(&mut self) {
         self.checkpoint();
         let heights = self.canvas.heights.clone();
-        self.doc.tidy(&|id| heights.get(&id).copied().unwrap_or(80.0));
+        let sheet = review::width(self);
+        self.doc.tidy(&|id| heights.get(&id).copied().unwrap_or(80.0), sheet);
         self.canvas.fit = true;
     }
 
@@ -486,13 +554,12 @@ impl App {
     /// The cycle: write, click, review, clack, and round again.
     fn stage_strip(&mut self, ui: &mut Ui, ctx: &Context, bar: Rect) {
         let t = self.theme.clone();
-        let moving = self.progress(ctx) < 1.0;
-        let review = self.doc.stage == Stage::Review;
-        let now = match (review, moving) {
-            (true, true) => 1,
-            (true, false) => 2,
-            (false, true) => 3,
-            (false, false) => 0,
+        let review = self.all_clicked();
+        let now = match self.turning {
+            Some(true) => 1,
+            Some(false) => 3,
+            None if review => 2,
+            None => 0,
         };
         let (step, h) = (78.0, 28.0);
         let strip = Rect::from_center_size(bar.center(), vec2(step * 4.0, h));
@@ -520,7 +587,11 @@ impl App {
             };
             p.text(r.center(), Align2::CENTER_CENTER, label, egui::FontId::proportional(14.0), color);
             if resp.clicked() {
-                self.go(ctx, if i == 1 || i == 2 { Stage::Review } else { Stage::Write });
+                // With only some paragraphs clicked you are still writing, so
+                // "Write" has nothing to do. "Clack" breaks up those few.
+                if i != 0 || review {
+                    self.turn(ctx, None, i == 1 || i == 2);
+                }
             }
         }
     }
@@ -593,7 +664,7 @@ impl App {
     fn bottom_bar(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         let bar = ui.max_rect();
-        let writing = self.doc.stage == Stage::Write;
+        let writing = !self.all_clicked();
         ui.horizontal_centered(|ui| {
             let words = self.doc.words();
             ui.label(
@@ -605,17 +676,17 @@ impl App {
                 self.next_fix(&ctx);
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if writing {
-                    if ui.button("Tidy").on_hover_text("Line the paragraphs up in columns").clicked() {
-                        self.tidy();
-                    }
-                    if ui.button("Show all").clicked() {
-                        self.canvas.fit = true;
-                    }
-                } else if ui
-                    .button("Copy text")
-                    .on_hover_text("Ticked versions, without the sentences you marked cut")
-                    .clicked()
+                if ui.button("Tidy").on_hover_text("Line the paragraphs up in columns").clicked() {
+                    self.tidy();
+                }
+                if ui.button("Show all").clicked() {
+                    self.canvas.fit = true;
+                }
+                if !writing
+                    && ui
+                        .button("Copy text")
+                        .on_hover_text("Ticked versions, without the sentences you marked cut")
+                        .clicked()
                 {
                     self.copy_all(&ctx);
                 }
@@ -647,7 +718,7 @@ impl App {
         let g = p.layout_job(job);
         p.galley(r.center() - g.size() / 2.0, g, ink);
         if resp.clicked() {
-            self.next_stage(&ctx);
+            self.turn_all(&ctx);
         }
     }
 
@@ -793,7 +864,11 @@ impl App {
         panel(ctx, "Keys", &mut open, 350.0, |ui| {
             let c = |k| ctx.format_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, k));
             let rows: Vec<(&str, String)> = vec![
-                ("Click or clack", c(Key::Enter)),
+                ("Click or clack everything", c(Key::Enter)),
+                (
+                    "Click or clack this paragraph",
+                    ctx.format_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::SHIFT, Key::Enter)),
+                ),
                 ("New sentence", "Double-click".into()),
                 ("Next sentence, or split at the cursor", "Enter".into()),
                 ("Try it another way", "Shift+Enter".into()),
@@ -802,12 +877,13 @@ impl App {
                 ("Link", "Drag the dot under a card".into()),
                 ("Unlink", "Click the middle of a line".into()),
                 ("Move a whole paragraph", "Drag its ¶ label".into()),
+                ("Remove a sentence", "Click its ×, or Delete".into()),
                 ("Select several", "Shift+drag, Shift+click".into()),
                 ("Next thing to fix", c(Key::J)),
                 ("Tidy, show all", format!("{}, {}", c(Key::L), c(Key::Num9))),
-                ("Review: highlight", "Drag, or double-click".into()),
-                ("Review: keep, rework, cut, clear", "1, 2, 3, 0".into()),
-                ("Review: move between sentences", "Arrow keys".into()),
+                ("In a paragraph: highlight", "Drag, or double-click".into()),
+                ("In a paragraph: keep, rework, cut, clear", "1, 2, 3, 0".into()),
+                ("In a paragraph: move between sentences", "Arrow keys".into()),
             ];
             egui::Grid::new("keys").num_columns(2).spacing([18.0, 7.0]).show(ui, |ui| {
                 for (what, key) in rows {
@@ -870,6 +946,7 @@ impl eframe::App for App {
             let missing = std::mem::replace(&mut self.settings.font, fonts::DEFAULT.into());
             self.say(&ctx, format!("{missing} isn't installed here, so this is Lora"), false);
         }
+        self.fly(&ctx);
         self.shortcuts(ui);
         let size: Vec2 = ctx.content_rect().size();
         if (size - Vec2::from(self.settings.window)).length() > 1.0 && size.x > 100.0 {
@@ -888,10 +965,7 @@ impl eframe::App for App {
             .frame(bar)
             .show_separator_line(false)
             .show(ui, |ui| self.bottom_bar(ui));
-        egui::CentralPanel::no_frame().show(ui, |ui| match self.doc.stage {
-            Stage::Write => canvas::show(self, ui),
-            Stage::Review => review::show(self, ui),
-        });
+        egui::CentralPanel::no_frame().show(ui, |ui| canvas::show(self, ui));
         let p = ui.painter();
         p.hline(top.response.rect.x_range(), top.response.rect.bottom(), edge);
         p.hline(low.response.rect.x_range(), low.response.rect.top(), edge);

@@ -5,11 +5,13 @@ A writing app where every sentence is a card. Lay your thoughts out on a canvas,
 ## The cycle
 
 1. **Write.** Double-click the canvas and type. Enter starts the next sentence, already linked. Shift+Enter tries the same sentence another way.
-2. **Click** (⌘↩ or Ctrl+Enter). Linked cards snap into paragraphs.
+2. **Click** (⌘↩ or Ctrl+Enter). Linked cards snap into paragraphs, right there on the canvas, and anything in the way moves over.
 3. **Review.** Click a sentence to mark it keep, rework or cut. Drag across words to highlight them. If a sentence leads to several others, you see every version of the paragraph: untick the ones you don't want.
 4. **Clack** (the same keys). Your ticked versions come back as cards, with the marks still on them. "to fix" takes you through them one by one.
 
-Versions you don't keep go to the **Shelf**, and so do deleted sentences. You can put any of them back.
+Every paragraph also has its own Click or Clack button beside its ¶ number, so you can read one while the rest are still cards. ⇧⌘↩ (Ctrl+Shift+Enter) does the same for the paragraph you're in. The label counts its words, and gives a range when the versions differ. Drag the label, or the edge of a clicked paragraph, to move it.
+
+The × in a card's corner removes it and joins up what's on either side. Removed sentences go to the **Shelf**, and so do versions you don't keep. You can put any of them back.
 
 Paragraphs read left to right across the canvas, then top to bottom. The ¶ numbers show the order. A card with no links stays out of the text unless you right-click it and choose "Use as its own paragraph". Copied and exported text leaves out sentences marked cut. All the shortcuts are under **Keys**.
 
@@ -40,8 +42,8 @@ Install [Rust](https://rustup.rs), then run `cargo run --release`. On Linux you 
 | File | What it does |
 | --- | --- |
 | `src/model.rs` | Sentences, links, versions, the shelf. No interface code. |
-| `src/canvas.rs` | Write: cards on the canvas |
-| `src/review.rs` | Review: paragraphs, marks, highlights |
+| `src/canvas.rs` | The canvas: cards, links, making room |
+| `src/review.rs` | Clicked paragraphs: versions, marks, highlights |
 | `src/app.rs` | Window, panels, shortcuts, undo, saving |
 | `src/theme.rs` | Colours and grain |
 | `src/audio.rs` | The click and clack sounds, made in code |

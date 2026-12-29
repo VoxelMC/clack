@@ -1,7 +1,7 @@
 //! Drives the real window contents with real key and mouse events.
 
 use clack::app::App;
-use clack::model::{Doc, Mark, Stage};
+use clack::model::{Doc, Mark};
 use clack::store::{Settings, Store};
 use egui::{Event, Key, Modifiers, PointerButton, Pos2, pos2, vec2};
 use egui_kittest::{Harness, kittest::Queryable};
@@ -90,7 +90,7 @@ fn fan() -> Doc {
     let w = d.add_variant(ids[1], 6);
     d.nodes.get_mut(&w).unwrap().text = "Silence was something you had to pay for.".into();
     d.link(w, ids[2]);
-    d.tidy(&|_| 110.0);
+    d.tidy(&|_| 110.0, 0.0);
     let more = d.import("I moved there in the spring. I told everyone it was for work.", [1100.0, 0.0], 6);
     d.nodes.get_mut(&more[1]).unwrap().color = 4;
     d
@@ -135,9 +135,9 @@ fn click_untick_clack_and_undo() {
     h.run_steps(4);
     shot(&mut h, "clicking");
     settle(&mut h);
-    assert_eq!(h.state().doc.stage, Stage::Review);
+    assert_eq!(h.state().doc.clicked.len(), 7);
     shot(&mut h, "review");
-    let r = h.get_by_label("Keep version 2").rect();
+    let r = h.get_by_label("Keep version 2 of paragraph 1").rect();
     click(&mut h, r.center());
     assert_eq!(h.state().doc.unticked.len(), 1);
     shot(&mut h, "unticked");
@@ -146,13 +146,13 @@ fn click_untick_clack_and_undo() {
     shot(&mut h, "clacking");
     settle(&mut h);
     let d = &h.state().doc;
-    assert_eq!((d.stage, d.nodes.len(), d.shelf.len()), (Stage::Write, 6, 1));
+    assert_eq!((d.clicked.len(), d.nodes.len(), d.shelf.len()), (0, 6, 1));
     assert_eq!(d.groups()[0].paths.len(), 2);
     shot(&mut h, "after");
     h.get_by_label("Undo").click();
     h.run_steps(3);
     let d = &h.state().doc;
-    assert_eq!((d.stage, d.nodes.len(), d.unticked.len()), (Stage::Review, 7, 1));
+    assert_eq!((d.clicked.len(), d.nodes.len(), d.unticked.len()), (7, 7, 1));
 }
 
 #[test]
@@ -172,7 +172,8 @@ fn flags_and_highlights_come_back_on_the_cards() {
     key(&mut h, Modifiers::NONE, Key::Escape);
     // A rough drag inside the first line lights up whole words.
     let line = h.state().sentence_rects[&1];
-    drag(&mut h, line.left_center() + vec2(46.0, 0.0), line.left_center() + vec2(110.0, 0.0));
+    let z = h.state().canvas.zoom;
+    drag(&mut h, line.left_center() + vec2(46.0, 0.0) * z, line.left_center() + vec2(110.0, 0.0) * z);
     let n = &h.state().doc.nodes[&1];
     assert_eq!(n.highlights.len(), 1);
     let lit: String = n.text.chars().skip(n.highlights[0].start).take(n.highlights[0].len()).collect();
@@ -186,6 +187,92 @@ fn flags_and_highlights_come_back_on_the_cards() {
     h.run_steps(3);
     typed(&mut h, " Edited.");
     assert!(h.state().doc.nodes[&1].text.ends_with("quiet. Edited."));
+}
+
+#[test]
+fn one_paragraph_clicks_and_clacks_by_itself() {
+    let (mut h, _) = with(fan());
+    settle(&mut h);
+    let home = h.state().doc.nodes[&1].pos;
+    h.get_by_label("Click paragraph 2").click();
+    h.run_steps(5);
+    shot(&mut h, "one-clicking");
+    settle(&mut h);
+    shot(&mut h, "one-clicked");
+    // It eased into view, since its far side was off the edge.
+    let last = h.state().sentence_rects[&7];
+    assert!(last.right() < 1240.0, "{last:?}");
+    assert_eq!(h.state().doc.clicked, [6, 7].into());
+    // The other one is still cards, and can still be written in.
+    let card = h.state().canvas.card_rect(&h.state().doc, 1).center();
+    click(&mut h, card);
+    typed(&mut h, "Still open. ");
+    assert!(h.state().doc.nodes[&1].text.contains("Still open."));
+    // The keys act on the paragraph in hand.
+    key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::Enter);
+    settle(&mut h);
+    assert_eq!(h.state().doc.clicked.len(), 7);
+    h.get_by_label("Clack paragraph 2").click();
+    settle(&mut h);
+    assert_eq!(h.state().doc.clicked, [1, 2, 3, 4, 5].into());
+    shot(&mut h, "other-clicked");
+    for _ in 0..4 {
+        key(&mut h, Modifiers::COMMAND, Key::Z);
+    }
+    assert!(h.state().doc.clicked.is_empty());
+    assert_eq!(h.state().doc.nodes[&1].pos, home);
+}
+
+#[test]
+fn a_clicked_paragraph_makes_room_and_moves() {
+    let mut d = Doc::new("Row");
+    for i in 0..4 {
+        d.import("One short line. Then another one.", [i as f32 * 340.0, 0.0], 6);
+    }
+    let (mut h, _) = with(d);
+    settle(&mut h);
+    key(&mut h, Modifiers::COMMAND, Key::Enter);
+    settle(&mut h);
+    let mut x: Vec<f32> = (0..4).map(|i| h.state().doc.nodes[&(i * 2 + 1)].pos[0]).collect();
+    assert!(x.windows(2).all(|w| w[1] - w[0] > 500.0), "{x:?}");
+    // A second round finds the room already there.
+    key(&mut h, Modifiers::COMMAND, Key::Enter);
+    settle(&mut h);
+    key(&mut h, Modifiers::COMMAND, Key::Enter);
+    settle(&mut h);
+    let again: Vec<f32> = (0..4).map(|i| h.state().doc.nodes[&(i * 2 + 1)].pos[0]).collect();
+    assert_eq!(x, again);
+    key(&mut h, Modifiers::COMMAND, Key::Num9);
+    settle(&mut h);
+    shot(&mut h, "row");
+    // Its edge is a handle; both sentences travel together.
+    let from = h.state().sentence_rects[&1].left_top() - vec2(6.0, 4.0);
+    drag(&mut h, from, from + vec2(0.0, 60.0));
+    let d = &h.state().doc;
+    assert!(d.nodes[&1].pos[1] > 40.0 && d.nodes[&2].pos[1] - d.nodes[&1].pos[1] < 120.0);
+    x[0] = d.nodes[&1].pos[0];
+    assert!((x[0] - again[0]).abs() < 1.0);
+}
+
+#[test]
+fn the_cross_removes_a_card() {
+    let (mut h, _) = with(fan());
+    settle(&mut h);
+    let at = h.get_by_label("Remove: By morning, nobody remembered the noise.").rect().center();
+    click(&mut h, at);
+    settle(&mut h);
+    shot(&mut h, "removed");
+    let d = &h.state().doc;
+    assert_eq!((d.nodes.len(), d.shelf.len()), (6, 1));
+    h.get_by_label("Undo").click();
+    h.run_steps(3);
+    assert_eq!(h.state().doc.nodes.len(), 7);
+    // Also while the card is open, and in the middle of a paragraph.
+    let card = h.state().canvas.card_rect(&h.state().doc, 2).center();
+    click(&mut h, card);
+    h.get_by_label("Remove: It hummed through the walls at night.").click();
+    h.run_steps(3);
+    assert!(h.state().doc.links.contains(&(1, 3)) && !h.state().doc.nodes.contains_key(&2));
 }
 
 #[test]

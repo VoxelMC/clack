@@ -1,14 +1,15 @@
-//! Write: sentence cards on a dotted canvas.
+//! The dotted canvas: sentence cards, and paragraphs clicked out of them.
 
 use crate::app::{App, alive};
 use crate::audio::Sound;
 use crate::fonts;
 use crate::model::{CARD_W, Doc, GAP_X, Id, Mark, split_sentences};
+use crate::review::{self, Sheet};
 use crate::theme::{CARD_HUES, alpha};
 use egui::text::{CCursor, CCursorRange};
 use egui::{
-    Align2, Color32, CursorIcon, Event, Key, Modifiers, PointerButton, Pos2, Rect, Sense, Shape, Stroke, StrokeKind,
-    Ui, Vec2, pos2, vec2,
+    Align2, Color32, Context, CursorIcon, Event, Key, Modifiers, PointerButton, Pos2, Rect, Sense, Shape, Stroke,
+    StrokeKind, Ui, Vec2, pos2, vec2,
 };
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
@@ -32,6 +33,10 @@ pub struct State {
     marquee: Option<Pos2>,
     glide: Option<Vec2>,
     reveal: Option<Id>,
+    /// Somewhere on screen to ease over to.
+    show: Option<Rect>,
+    /// A sentence in the clicked paragraph last touched.
+    pub sheet: Option<Id>,
 }
 
 impl Default for State {
@@ -50,6 +55,8 @@ impl Default for State {
             marquee: None,
             glide: None,
             reveal: None,
+            show: None,
+            sheet: None,
         }
     }
 }
@@ -59,7 +66,7 @@ impl State {
         self.rect.min + self.pan + vec2(p[0], p[1]) * self.zoom
     }
 
-    fn to_world(&self, p: Pos2) -> [f32; 2] {
+    pub fn to_world(&self, p: Pos2) -> [f32; 2] {
         ((p - self.rect.min - self.pan) / self.zoom).into()
     }
 
@@ -72,7 +79,27 @@ impl State {
         self.editing.or_else(|| self.selected.iter().next().copied())
     }
 
+    /// The paragraph in hand, by one of its sentences.
+    pub fn here(&self) -> Option<Id> {
+        self.current().or(self.sheet)
+    }
+
+    /// No card is open or selected, so keys belong to the sheets.
+    pub fn free(&self) -> bool {
+        self.editing.is_none() && self.selected.is_empty()
+    }
+
+    pub fn pick_sheet(&mut self, id: Id) {
+        self.selected.clear();
+        self.sheet = Some(id);
+    }
+
+    pub fn bring(&mut self, r: Rect) {
+        self.show = Some(r);
+    }
+
     pub fn select(&mut self, id: Id) {
+        self.sheet = None;
         self.selected = [id].into();
         self.reveal = Some(id);
     }
@@ -100,8 +127,9 @@ impl State {
     }
 
     pub fn forget_missing(&mut self, doc: &Doc) {
-        self.selected = alive(doc, &self.selected);
-        self.editing = self.editing.filter(|i| doc.nodes.contains_key(i));
+        self.selected = alive(doc, &self.selected).difference(&doc.clicked).copied().collect();
+        self.editing = self.editing.filter(|i| doc.nodes.contains_key(i) && !doc.clicked.contains(i));
+        self.sheet = self.sheet.filter(|i| doc.nodes.contains_key(i));
         self.linking = None;
     }
 
@@ -120,7 +148,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     navigate(app, ui, &bg);
     measure(app, ui);
     if std::mem::take(&mut app.canvas.fit) {
-        fit(app);
+        fit(app, ui.ctx());
     }
     glide(app, ui);
     dots(app, ui);
@@ -142,14 +170,18 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     } else if bg.clicked() {
         app.canvas.stop_editing(&mut app.doc);
         app.canvas.selected.clear();
+        app.canvas.sheet = None;
+        app.review.selected = None;
         app.touch();
     }
 
     measure(app, ui);
-    let t = app.progress(ui.ctx());
-    links(app, ui, t);
-    labels(app, ui, t);
-    cards(app, ui, t);
+    let sheets = sheets(app, ui.ctx());
+    links(app, ui);
+    review::show(app, ui, &sheets);
+    cards(app, ui, &sheets);
+    labels(app, ui, &sheets);
+    flying(app, ui);
     marquee(app, ui, &bg);
 
     if app.doc.nodes.is_empty() {
@@ -200,14 +232,135 @@ fn navigate(app: &mut App, ui: &Ui, bg: &egui::Response) {
     }
 }
 
-fn fit(app: &mut App) {
+/// Every clicked paragraph, laid out where it is drawn right now.
+fn sheets(app: &mut App, ctx: &Context) -> Vec<Sheet> {
+    let groups = app.groups();
+    let shown = groups.iter().filter(|g| !g.loose || app.doc.is_clicked(g)).enumerate();
+    let mut all: Vec<Sheet> =
+        shown.filter(|(_, g)| app.doc.is_clicked(g)).filter_map(|(i, g)| review::lay(app, ctx, g, i + 1)).collect();
+    // The one in hand goes on top.
+    all.sort_by_key(|s| app.canvas.sheet.is_some_and(|i| s.nodes.contains(&i)));
+    all
+}
+
+const LABEL_H: f32 = 30.0;
+
+/// What a paragraph covers on the canvas, in canvas units.
+pub struct Body {
+    nodes: BTreeSet<Id>,
+    rects: Vec<Rect>,
+}
+
+impl Body {
+    fn all(&self) -> Rect {
+        self.rects.iter().fold(Rect::NOTHING, |a, r| a.union(*r))
+    }
+
+    fn hits(&self, o: &Body) -> bool {
+        self.rects.iter().any(|a| o.rects.iter().any(|b| a.expand(26.0).intersects(*b)))
+    }
+
+    fn slide(&mut self, by: Vec2) {
+        for r in &mut self.rects {
+            *r = r.translate(by);
+        }
+    }
+}
+
+pub fn bodies(app: &mut App, ctx: &Context) -> Vec<Body> {
+    let groups = app.groups();
+    let c = &app.canvas;
+    let world = |r: Rect| Rect::from_min_max(c.to_world(r.min).into(), c.to_world(r.max).into());
+    let body = |g: &crate::model::Group| {
+        let mut rects: Vec<Rect> = if app.doc.is_clicked(g) {
+            review::lay(app, ctx, g, 0).map(|s| world(s.rect)).into_iter().collect()
+        } else {
+            g.nodes.iter().map(|id| world(c.card_rect(&app.doc, *id))).collect()
+        };
+        if let Some(top) = rects.iter_mut().min_by(|a, b| a.top().total_cmp(&b.top()))
+            && !g.loose
+        {
+            top.min.y -= LABEL_H;
+        }
+        Body { nodes: g.nodes.clone(), rects }
+    };
+    groups.iter().map(body).collect()
+}
+
+/// Eases the view over to all of one paragraph.
+pub fn bring_paragraph(app: &mut App, ctx: &Context, id: Id) {
+    if let Some(b) = bodies(app, ctx).iter().find(|b| b.nodes.contains(&id)) {
+        let r = b.all();
+        let c = &mut app.canvas;
+        c.show = Some(Rect::from_min_max(c.to_screen(r.min.into()), c.to_screen(r.max.into())));
+    }
+}
+
+/// A place to the right of everything, level with the top.
+fn beside(app: &mut App, ctx: &Context) -> [f32; 2] {
+    let right = bodies(app, ctx).iter().map(|b| b.all().right()).fold(f32::NEG_INFINITY, f32::max);
+    let top = app.doc.nodes.values().map(|n| n.pos[1]).fold(f32::INFINITY, f32::min);
+    if right.is_finite() { [right + GAP_X * 1.6, top] } else { [0.0, 0.0] }
+}
+
+/// Paragraphs change size when they click or clack. Moves the others out of
+/// the way, leaving alone whatever wasn't touched.
+/// What was side by side stays side by side, and what was stacked stays stacked.
+pub fn make_room(app: &mut App, ctx: &Context, changed: &BTreeSet<Id>, before: &[Body]) {
+    let middle = app.canvas.to_world(app.canvas.rect.center()).into();
+    let is_changed = |b: &Body| b.nodes.iter().any(|n| changed.contains(n));
+    let mut rest = bodies(app, ctx);
+    let far = |b: &Body, from: Pos2| b.all().distance_to_pos(from);
+    // Whatever changed nearest the middle of the view stays put.
+    let Some(first) = (0..rest.len())
+        .filter(|&i| is_changed(&rest[i]))
+        .min_by(|&a, &b| far(&rest[a], middle).total_cmp(&far(&rest[b], middle)))
+    else {
+        return;
+    };
+    let anchor = rest.remove(first);
+    let from = anchor.all().center();
+    rest.sort_by(|a, b| far(a, from).total_cmp(&far(b, from)));
+    let was = |b: &Body| before.iter().find(|o| !o.nodes.is_disjoint(&b.nodes)).unwrap_or(b).all();
+    let mut placed = vec![(anchor, true)];
+    for mut b in rest {
+        let mut moved = is_changed(&b);
+        let (mut total, mut way) = (Vec2::ZERO, None);
+        // Always the same way, so it can't bounce between two neighbours.
+        while let Some((pusher, _)) = placed.iter().find(|(p, m)| (*m || moved) && p.hits(&b)) {
+            let (p, r) = (pusher.all().expand(GAP_X), b.all());
+            let way = *way.get_or_insert_with(|| {
+                let (p, r) = (was(pusher), was(&b));
+                let apart = |a: egui::Rangef, b: egui::Rangef| (a.min - b.max).max(b.min - a.max);
+                let stacked = apart(p.y_range(), r.y_range()) > apart(p.x_range(), r.x_range());
+                let d = r.center() - p.center();
+                if stacked { vec2(0.0, 1f32.copysign(d.y)) } else { vec2(1f32.copysign(d.x), 0.0) }
+            });
+            let by = vec2(
+                if way.x > 0.0 { p.right() - r.left() } else { p.left() - r.right() },
+                if way.y > 0.0 { p.bottom() - r.top() } else { p.top() - r.bottom() },
+            ) * way.abs();
+            b.slide(by);
+            total += by;
+            moved = true;
+        }
+        for id in b.nodes.iter().filter(|_| total != Vec2::ZERO) {
+            let n = app.doc.nodes.get_mut(id).unwrap();
+            n.pos = [n.pos[0] + total.x, n.pos[1] + total.y];
+        }
+        placed.push((b, moved));
+    }
+    app.touch();
+}
+
+fn fit(app: &mut App, ctx: &Context) {
+    let mut all = bodies(app, ctx).iter().fold(Rect::NOTHING, |a, b| a.union(b.all()));
     let c = &mut app.canvas;
-    let mut all = Rect::NOTHING;
-    for (id, n) in &app.doc.nodes {
+    for (id, n) in app.doc.nodes.iter().filter(|(id, _)| !app.doc.clicked.contains(id)) {
         all = all.union(Rect::from_min_size(Pos2::from(n.pos), vec2(CARD_W, c.height(*id))));
     }
     if all.is_positive() {
-        let room = c.rect.size() - vec2(120.0, 110.0);
+        let room = c.rect.size() - vec2(120.0, 90.0);
         c.zoom = (room.x / all.width()).min(room.y / all.height()).clamp(0.2, 1.0);
         c.pan = c.rect.size() / 2.0 - all.center().to_vec2() * c.zoom;
         c.glide = None;
@@ -219,10 +372,8 @@ fn fit(app: &mut App) {
 fn glide(app: &mut App, ui: &Ui) {
     let motion = app.settings.motion;
     let c = &mut app.canvas;
-    if let Some(id) = c.reveal.take()
-        && app.doc.nodes.contains_key(&id)
-    {
-        let r = c.card_rect(&app.doc, id);
+    let card = c.reveal.take().filter(|id| app.doc.nodes.contains_key(id)).map(|id| c.card_rect(&app.doc, id));
+    if let Some(r) = c.show.take().or(card) {
         let safe = c.rect.shrink2(vec2(24.0, 40.0));
         let push = |lo: f32, hi: f32, a: f32, b: f32| {
             if a < lo {
@@ -288,12 +439,26 @@ fn measure(app: &mut App, ui: &Ui) {
     app.canvas.heights = heights;
 }
 
-/// Where a card is drawn: its place, or on its way there from the paragraph.
-fn drawn_rect(app: &App, id: Id, t: f32) -> Rect {
-    let home = app.canvas.card_rect(&app.doc, id);
-    match app.sentence_rects.get(&id) {
-        Some(from) if t < 1.0 => home.translate((from.min - home.min) * (1.0 - spring(t))),
-        _ => home,
+/// Where a card is drawn: its place, or on its way there.
+fn drawn_rect(app: &App, id: Id) -> Rect {
+    app.canvas.card_rect(&app.doc, id).translate(app.flight(id).1)
+}
+
+/// Cards on their way into a paragraph.
+fn flying(app: &App, ui: &Ui) {
+    let z = app.canvas.zoom;
+    for id in &app.doc.clicked {
+        let (t, _) = app.flight(*id);
+        let (Some(from), Some(to), Some(n)) = (app.flight_from(*id), app.sentence_rects.get(id), app.doc.nodes.get(id))
+        else {
+            continue;
+        };
+        let mut p = ui.painter().clone();
+        p.set_opacity(1.0 - t * t);
+        let at = app.canvas.to_screen(from);
+        let r = Rect::from_min_size(at + (to.min - at) * spring(t), vec2(CARD_W, app.canvas.height(*id)) * z);
+        app.paint_card(&p, r, app.theme.card(n.color), z, false);
+        p.galley(r.min + Vec2::splat(PAD * z), galley(app, ui, *id), app.theme.text);
     }
 }
 
@@ -319,14 +484,20 @@ fn wire(ui: &Ui, pts: [Pos2; 4], stroke: Stroke) {
     ));
 }
 
-fn links(app: &mut App, ui: &mut Ui, t: f32) {
+fn links(app: &mut App, ui: &mut Ui) {
     let mut cut = None;
     let th = app.theme.clone();
     let pointer = ui.input(|i| i.pointer.hover_pos());
-    let color = alpha(crate::theme::mix(th.outline, th.text, if th.dark { 0.6 } else { 0.0 }), 0.75 * t);
     for &(a, b) in &app.doc.links {
         let (Some(_), Some(_)) = (app.doc.nodes.get(&a), app.doc.nodes.get(&b)) else { continue };
-        let pts = curve(drawn_rect(app, a, t).center_bottom(), drawn_rect(app, b, t).center_top());
+        if app.doc.clicked.contains(&a) {
+            continue;
+        }
+        let color = alpha(
+            crate::theme::mix(th.outline, th.text, if th.dark { 0.6 } else { 0.0 }),
+            0.75 * app.flight(a).0.min(app.flight(b).0),
+        );
+        let pts = curve(drawn_rect(app, a).center_bottom(), drawn_rect(app, b).center_top());
         if !Rect::from_points(&pts).expand(8.0).intersects(app.canvas.rect) {
             continue;
         }
@@ -362,44 +533,77 @@ fn links(app: &mut App, ui: &mut Ui, t: f32) {
     }
 }
 
-/// "¶ 2 · 3 versions" above each paragraph. Dragging it moves the lot.
-fn labels(app: &mut App, ui: &mut Ui, t: f32) {
+/// "¶ 2 · 3 versions · 40 words" above each paragraph, with its own button to
+/// click or clack. Dragging the words moves the lot.
+fn labels(app: &mut App, ui: &mut Ui, sheets: &[Sheet]) {
     let groups = app.groups();
-    let mut n = 0;
-    for g in groups.iter().filter(|g| !g.loose) {
-        n += 1;
+    let th = app.theme.clone();
+    let z = app.canvas.zoom;
+    let mut turn = None;
+    for (i, g) in groups.iter().filter(|g| !g.loose || app.doc.is_clicked(g)).cloned().enumerate().collect::<Vec<_>>() {
+        let n = i + 1;
         let Some(&root) = g.paths.first().and_then(|p| p.first()) else { continue };
         if !app.doc.nodes.contains_key(&root) {
             continue;
         }
-        let r = drawn_rect(app, root, t);
-        let text = match g.paths.len() {
+        let sheet = sheets.iter().find(|s| s.root == root);
+        let r = sheet.map_or_else(|| drawn_rect(app, root), |s| s.rect);
+        let mut text = match g.paths.len() {
             1 => format!("¶ {n}"),
             _ if g.truncated => format!("¶ {n} · more than {} versions", g.paths.len()),
             v => format!("¶ {n} · {v} versions"),
         };
-        let size = (14.0 * app.canvas.zoom).clamp(10.0, 18.0);
-        let gal = ui.painter().layout_no_wrap(text, fonts::italic(size), app.theme.muted);
-        let at = r.left_top() - vec2(-2.0, gal.size().y + 5.0);
-        let resp = ui.interact(
-            Rect::from_min_size(at, gal.size()).expand(4.0),
-            ui.scope_id().with(("para", root)),
-            Sense::drag(),
-        );
+        match app.doc.words_in(&g) {
+            (1, 1) => text += " · 1 word",
+            (a, b) if a == b => text += &format!(" · {a} words"),
+            (a, b) => text += &format!(" · {a}–{b} words"),
+        }
+        let size = (14.0 * z).clamp(10.0, 18.0);
+        let gal = ui.painter().layout_no_wrap(text.clone(), fonts::italic(size), th.muted);
+        let at = r.left_top() - vec2(-2.0, gal.size().y + 8.0 * z.min(1.0));
+        let area = Rect::from_min_size(at, gal.size());
+        if !area.expand2(vec2(90.0, 10.0)).intersects(app.canvas.rect) {
+            continue;
+        }
+        let resp = ui.interact(area.expand(4.0), ui.scope_id().with(("para", root)), Sense::drag());
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, text.clone()));
         let resp = resp.on_hover_cursor(CursorIcon::Grab);
-        let color = if resp.hovered() { app.theme.text } else { app.theme.muted };
+        let color = if resp.hovered() { th.text } else { th.muted };
         ui.painter().galley_with_override_text_color(at, gal, color);
         if resp.drag_started() {
             app.checkpoint();
-            app.canvas.selected = g.nodes.clone();
+            if sheet.is_some() {
+                app.canvas.pick_sheet(root);
+            } else {
+                app.canvas.selected = g.nodes.clone();
+            }
         }
         if resp.dragged() {
             shift(app, &g.nodes, resp.drag_delta());
         }
+
+        let word = if sheet.is_some() { "Clack" } else { "Click" };
+        let ink = egui::FontId::proportional((size * 0.88).max(9.0));
+        let gal = ui.painter().layout_no_wrap(word.into(), ink, th.text);
+        let pill = Rect::from_min_size(
+            pos2(area.right() + size * 0.6, area.center().y - gal.size().y / 2.0 - 2.0),
+            gal.size() + vec2(size, 4.0),
+        );
+        let b = ui.interact(pill.expand(3.0), ui.scope_id().with(("turn", root)), Sense::click());
+        b.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{word} paragraph {n}")));
+        let (fill, ink) = if b.hovered() { (th.accent, th.on_accent()) } else { (th.panel, th.text) };
+        ui.painter().rect(pill, size * 0.35, fill, Stroke::new(1.0, th.outline), StrokeKind::Middle);
+        ui.painter().galley_with_override_text_color(pill.center() - gal.size() / 2.0, gal, ink);
+        if b.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+            turn = Some((root, sheet.is_none()));
+        }
+    }
+    if let Some((root, on)) = turn {
+        app.turn(ui.ctx(), Some(root), on);
     }
 }
 
-fn shift(app: &mut App, ids: &BTreeSet<Id>, by: Vec2) {
+pub fn shift(app: &mut App, ids: &BTreeSet<Id>, by: Vec2) {
     let by = by / app.canvas.zoom;
     for id in ids {
         if let Some(n) = app.doc.nodes.get_mut(id) {
@@ -419,10 +623,11 @@ enum Act {
     Solo(Id),
     Variant(Id),
     Delete(Id),
+    Refuse,
 }
 
-fn cards(app: &mut App, ui: &mut Ui, t: f32) {
-    let mut order: Vec<Id> = app.doc.nodes.keys().copied().collect();
+fn cards(app: &mut App, ui: &mut Ui, sheets: &[Sheet]) {
+    let mut order: Vec<Id> = app.doc.nodes.keys().copied().filter(|i| !app.doc.clicked.contains(i)).collect();
     order.sort_by_key(|id| (app.canvas.editing == Some(*id), app.canvas.selected.contains(id)));
     let (th, z) = (app.theme.clone(), app.canvas.zoom);
     let pointer = ui.input(|i| i.pointer.hover_pos());
@@ -433,7 +638,8 @@ fn cards(app: &mut App, ui: &mut Ui, t: f32) {
     let mut act = None;
 
     for id in order {
-        let r = drawn_rect(app, id, t);
+        let r = drawn_rect(app, id);
+        let t = app.flight(id).0;
         if !r.expand(20.0).intersects(app.canvas.rect) && app.canvas.editing != Some(id) {
             continue;
         }
@@ -445,6 +651,7 @@ fn cards(app: &mut App, ui: &mut Ui, t: f32) {
 
         if resp.drag_started_by(PointerButton::Primary) {
             app.checkpoint();
+            app.canvas.sheet = None;
             if !app.canvas.selected.contains(&id) {
                 app.canvas.selected = [id].into();
             }
@@ -515,12 +722,35 @@ fn cards(app: &mut App, ui: &mut Ui, t: f32) {
             let ink = if crate::theme::contrast(Color32::BLACK, color) > 5.0 { Color32::BLACK } else { Color32::WHITE };
             let g = p.layout_no_wrap(word.into(), egui::FontId::proportional((12.0 * z).max(8.0)), ink);
             let size = g.size() + vec2(14.0, 4.0) * z;
-            let tr = Rect::from_min_size(r.right_top() - vec2(size.x + 10.0 * z, size.y / 2.0), size);
+            let tr = Rect::from_min_size(r.right_bottom() - vec2(size.x + 10.0 * z, size.y / 2.0), size);
             let c = ui.interact(tr, ui.scope_id().with(("tag", id)), Sense::click());
             p.rect(tr, 5.0 * z, color, Stroke::new(1.0, th.outline), StrokeKind::Middle);
             p.galley(tr.center() - g.size() / 2.0, g, ink);
             if c.on_hover_cursor(CursorIcon::PointingHand).on_hover_text("Done? Click to clear").clicked() {
                 act = Some(Act::Done(id));
+            }
+        }
+
+        // The little cross in the corner. Too small to hit when zoomed far out.
+        if z > 0.4 {
+            let at = r.right_top() + vec2(-10.5, 10.5) * z;
+            let c = ui.interact(
+                Rect::from_center_size(at, Vec2::splat((20.0 * z).max(14.0))),
+                ui.scope_id().with(("remove", id)),
+                Sense::click(),
+            );
+            c.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Remove: {}", node.text)));
+            let ink = if c.hovered() {
+                p.circle(at, 9.0 * z, th.red, Stroke::new(1.0, th.outline));
+                if crate::theme::contrast(Color32::BLACK, th.red) > 5.0 { Color32::BLACK } else { Color32::WHITE }
+            } else {
+                alpha(th.text, if pointer.is_some_and(|q| r.contains(q)) { 0.8 } else { 0.4 })
+            };
+            let (x, line) = (3.4 * z, Stroke::new(1.4 * z.max(0.7), ink));
+            p.line_segment([at - vec2(x, x), at + vec2(x, x)], line);
+            p.line_segment([at - vec2(x, -x), at + vec2(x, -x)], line);
+            if c.on_hover_cursor(CursorIcon::PointingHand).on_hover_text("Move to the shelf").clicked() {
+                act = Some(Act::Delete(id));
             }
         }
 
@@ -552,7 +782,8 @@ fn cards(app: &mut App, ui: &mut Ui, t: f32) {
                     wire(ui, curve(r.center_bottom(), end), Stroke::new(2.0, th.accent));
                 }
                 if c.drag_stopped() {
-                    act = Some(Act::Link(id, q));
+                    let blocked = target.is_none() && sheets.iter().any(|s| s.rect.contains(q));
+                    act = Some(if blocked { Act::Refuse } else { Act::Link(id, q) });
                 }
             }
             if c.on_hover_cursor(CursorIcon::Crosshair).clicked() {
@@ -629,8 +860,16 @@ fn perform(app: &mut App, ui: &Ui, act: Act, target: Option<Id>) {
         }
         Act::Delete(id) => {
             app.canvas.stop_editing(&mut app.doc);
-            app.checkpoint();
-            app.doc.remove(id, true);
+            // A blank card is already gone, with nothing to bring back.
+            if app.doc.nodes.contains_key(&id) {
+                app.checkpoint();
+                app.doc.remove(id, true);
+                app.say(ui.ctx(), "Moved to the shelf", true);
+            }
+        }
+        Act::Refuse => {
+            app.canvas.linking = None;
+            app.say(ui.ctx(), "Clack that paragraph first, then link to its cards", false);
         }
     }
     app.canvas.forget_missing(&app.doc);
@@ -712,7 +951,7 @@ fn editing_keys(app: &mut App, ui: &Ui) {
     } else if hit(Modifiers::NONE, Key::Enter) {
         app.checkpoint();
         if blank {
-            new_paragraph(app, id);
+            new_paragraph(app, ui.ctx(), id);
         } else {
             let at = cursor(ui, id).map_or(len, |c| c.end);
             let new = if at == 0 { app.doc.insert_after(id, "", h) } else { app.doc.split(id, at, h) };
@@ -760,7 +999,7 @@ fn editing_keys(app: &mut App, ui: &Ui) {
 }
 
 /// Enter on an empty card closes this paragraph and opens the next column.
-fn new_paragraph(app: &mut App, id: Id) {
+fn new_paragraph(app: &mut App, ctx: &Context, id: Id) {
     let old = app.doc.nodes[&id].clone();
     let group = app.doc.groups().into_iter().find(|g| g.nodes.contains(&id)).map(|g| g.nodes).unwrap_or_default();
     if group.len() < 2 {
@@ -768,8 +1007,9 @@ fn new_paragraph(app: &mut App, id: Id) {
     }
     let top = group.iter().map(|i| app.doc.nodes[i].pos[1]).fold(f32::INFINITY, f32::min);
     app.canvas.stop_editing(&mut app.doc);
-    let right = app.doc.nodes.values().map(|n| n.pos[0]).fold(old.pos[0], f32::max);
-    let new = app.doc.add("", [right + CARD_W + GAP_X * 1.6, top], (old.color + 1) % HUES);
+    app.touch();
+    let x = beside(app, ctx)[0];
+    let new = app.doc.add("", [x, top], (old.color + 1) % HUES);
     app.canvas.edit(&mut app.doc, new, None);
 }
 
@@ -834,13 +1074,12 @@ fn canvas_keys(app: &mut App, ui: &Ui) {
         }
     }
     if hit(Modifiers::COMMAND, Key::A) {
-        app.canvas.selected = app.doc.nodes.keys().copied().collect();
+        app.canvas.selected = app.doc.nodes.keys().copied().filter(|i| !app.doc.clicked.contains(i)).collect();
     }
     if let Some(text) = take_paste(ui, |s| !s.trim().is_empty()) {
         app.checkpoint();
-        let right = app.doc.nodes.values().map(|n| n.pos[0] + CARD_W + GAP_X * 1.6).fold(f32::NEG_INFINITY, f32::max);
-        let top = app.doc.nodes.values().map(|n| n.pos[1]).fold(f32::INFINITY, f32::min);
-        paste(app, ui, &text, if right.is_finite() { [right, top] } else { [0.0, 0.0] });
+        let at = beside(app, ui.ctx());
+        paste(app, ui, &text, at);
     }
 }
 
@@ -850,8 +1089,8 @@ fn marquee(app: &mut App, ui: &Ui, bg: &egui::Response) {
     let r = Rect::from_two_pos(from, to);
     let t = &app.theme;
     ui.painter().rect(r, 3.0, alpha(t.accent, 0.12), Stroke::new(1.0, t.accent), StrokeKind::Middle);
-    app.canvas.selected =
-        app.doc.nodes.keys().copied().filter(|&i| app.canvas.card_rect(&app.doc, i).intersects(r)).collect();
+    let caught = |i: &Id| !app.doc.clicked.contains(i) && app.canvas.card_rect(&app.doc, *i).intersects(r);
+    app.canvas.selected = app.doc.nodes.keys().copied().filter(caught).collect();
     if bg.drag_stopped() || !ui.input(|i| i.pointer.any_down()) {
         app.canvas.marquee = None;
     }

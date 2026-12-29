@@ -1,23 +1,29 @@
-//! Review: the sentences clicked together, to read, flag and highlight.
+//! Paragraphs clicked together: sheets on the canvas to read, flag and
+//! highlight.
 
 use crate::app::App;
-use crate::canvas::spring;
 use crate::fonts;
-use crate::model::{Group, Id, Mark, Path};
+use crate::model::{CARD_W, Group, Id, Mark, Path};
 use crate::theme::{alpha, mix, paint_grain};
 use egui::text::{CCursor, LayoutJob, TextFormat};
-use egui::{Align2, Color32, CursorIcon, Key, Modifiers, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2};
-use std::collections::{BTreeMap, HashSet};
+use egui::{
+    Align2, Color32, Context, CursorIcon, Key, Modifiers, PointerButton, Pos2, Rect, Sense, Stroke, StrokeKind, Ui,
+    Vec2, pos2, vec2,
+};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
 
+/// Space between a sheet's edge and its text.
+const PAD: f32 = 24.0;
+
 #[derive(Default)]
 pub struct State {
-    /// The chosen sentence, as (block, position in the block).
-    selected: Option<(usize, usize)>,
+    /// The chosen sentence, as (version, position in it).
+    pub selected: Option<(Path, usize)>,
     follow: bool,
-    /// A highlight being drawn: block, first and latest character.
-    drag: Option<(usize, usize, usize)>,
+    /// A highlight being drawn: version, first and latest character.
+    drag: Option<(Path, usize, usize)>,
 }
 
 /// A sentence inside a laid-out paragraph.
@@ -28,6 +34,8 @@ struct Seg {
 
 struct Block {
     path: Path,
+    /// Which version this is, from 1.
+    version: usize,
     segs: Vec<Seg>,
     galley: Arc<egui::Galley>,
     /// One of several versions, so it gets a box to tick.
@@ -36,131 +44,120 @@ struct Block {
     at: Pos2,
 }
 
-enum Item {
-    Note(String, Pos2),
-    Block(usize),
+/// One paragraph laid out at the current zoom.
+pub struct Sheet {
+    pub root: Id,
+    pub nodes: std::collections::BTreeSet<Id>,
+    pub rect: Rect,
+    number: usize,
+    note: Option<String>,
+    blocks: Vec<Block>,
 }
 
-pub fn show(app: &mut App, ui: &mut Ui) {
-    let area = ui.max_rect();
-    ui.set_clip_rect(area);
-    app.paint_paper(ui.painter(), area);
-    let t = app.progress(ui.ctx());
-    let groups = app.groups();
+/// How wide a sheet is on the canvas, before zoom.
+pub fn width(app: &App) -> f32 {
+    app.settings.font_size * 30.0 + PAD * 2.0
+}
+
+/// Lays a paragraph out where its cards are: from the left edge of a single
+/// column, or in the middle of a wide spread of versions.
+pub fn lay(app: &App, ctx: &Context, g: &Group, number: usize) -> Option<Sheet> {
+    let root = *g.paths.first()?.first()?;
+    let z = app.canvas.zoom;
+    let size = app.settings.font_size * 1.06 * z;
+    let w = width(app);
+    let (mut left, mut right, mut top) = (f32::INFINITY, f32::NEG_INFINITY, f32::INFINITY);
+    for id in &g.nodes {
+        let p = app.doc.nodes[id].pos;
+        (left, right, top) = (left.min(p[0]), right.max(p[0] + CARD_W), top.min(p[1]));
+    }
+    if right - left > w {
+        left = (left + right - w) / 2.0;
+    }
+    let origin = app.canvas.to_screen([left, top]);
+
+    let choice = g.paths.len() > 1;
+    let note = choice.then(|| {
+        if g.truncated {
+            format!("The first {} of many versions. Unlink a few to choose.", g.paths.len())
+        } else {
+            "Tick the versions to keep.".into()
+        }
+    });
+    // After the first version, what every version shares goes quiet, so the
+    // eye lands on what is different.
+    let mut uses: BTreeMap<Id, usize> = BTreeMap::new();
+    for id in g.paths.iter().flatten() {
+        *uses.entry(*id).or_default() += 1;
+    }
+    let indent = if choice { 36.0 } else { 0.0 };
+    let mut y = origin.y + if choice { 60.0 } else { PAD - 4.0 } * z;
+    let mut blocks = Vec::new();
+    for (v, path) in g.paths.iter().enumerate() {
+        let wrap = (w - PAD * 2.0 - indent) * z;
+        let (job, segs) = compose(app, path, size, wrap, |id| v > 0 && uses[&id] == g.paths.len());
+        let galley = ctx.fonts_mut(|f| f.layout_job(job));
+        let h = galley.size().y;
+        let at = pos2(origin.x + (PAD + indent) * z, y);
+        blocks.push(Block { path: path.clone(), version: v + 1, segs, galley, choice, fixed: g.truncated, at });
+        y += h + if choice { 34.0 * z } else { 0.0 };
+    }
+    let bottom = y + if choice { -8.0 } else { PAD - 4.0 } * z;
+    let rect = Rect::from_min_max(origin, pos2(origin.x + w * z, bottom));
+    Some(Sheet { root, nodes: g.nodes.clone(), rect, number, note, blocks })
+}
+
+pub fn show(app: &mut App, ui: &mut Ui, sheets: &[Sheet]) {
     let mut rects = std::mem::take(&mut app.sentence_rects);
     rects.clear();
-    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-        ui.set_opacity(((t - 0.25) / 0.75).clamp(0.0, 1.0));
-        page(app, ui, &groups, &mut rects);
-    });
+    for s in sheets {
+        let (t, _) = app.flight(s.root);
+        if s.rect.expand(20.0).intersects(app.canvas.rect) || t < 1.0 {
+            ui.scope(|ui| {
+                ui.set_opacity(((t - 0.25) / 0.75).clamp(0.0, 1.0));
+                sheet(app, ui, s, &mut rects);
+            });
+        }
+    }
     app.sentence_rects = rects;
-    if t < 1.0 {
-        flying_cards(app, ui, t);
+    if app.canvas.free() {
+        keys(app, ui, sheets);
     }
+    mark_bar(app, ui, sheets);
 }
 
-/// The cards, on their way from the canvas into the paragraph.
-fn flying_cards(app: &App, ui: &Ui, t: f32) {
-    let mut p = ui.painter().clone();
-    p.set_opacity(1.0 - t * t);
-    let z = app.canvas.zoom;
-    for (id, n) in &app.doc.nodes {
-        let Some(to) = app.sentence_rects.get(id) else { continue };
-        let from = app.canvas.card_rect(&app.doc, *id);
-        let r = from.translate((to.min - from.min) * spring(t));
-        app.paint_card(&p, r, app.theme.card(n.color), z, false);
-        let g = p.layout_job(app.text_job(n, app.settings.font_size * z, (crate::model::CARD_W - 28.0) * z));
-        p.galley(r.min + Vec2::splat(14.0 * z), g, app.theme.text);
+fn sheet(app: &mut App, ui: &mut Ui, s: &Sheet, rects: &mut HashMap<Id, Rect>) {
+    let (th, z) = (app.theme.clone(), app.canvas.zoom);
+    let resp = ui.interact(s.rect, egui::Id::unique(("sheet", s.root)), Sense::click_and_drag());
+    if resp.clicked() || resp.drag_started() {
+        app.canvas.pick_sheet(s.root);
+        app.review.selected = None;
     }
-}
-
-fn page(app: &mut App, ui: &mut Ui, groups: &[Group], rects: &mut std::collections::HashMap<Id, Rect>) {
-    let th = app.theme.clone();
-    let full = ui.available_width();
-    let size = app.settings.font_size * 1.12;
-    let width = (size * 37.0).min(full - 150.0);
-    let origin = ui.cursor().min;
-    let left = origin.x + (full - width) / 2.0;
-    let top = origin.y + 34.0;
-    let mut y = top + 34.0;
-
-    let mut blocks: Vec<Block> = Vec::new();
-    let mut items = Vec::new();
-    let all_loose = groups.iter().all(|g| g.loose);
-    let note = |items: &mut Vec<Item>, y: &mut f32, s: String| {
-        items.push(Item::Note(s, pos2(left, *y)));
-        *y += 28.0;
-    };
-    let mut number = 0;
-    for g in groups.iter().filter(|g| !g.loose || all_loose) {
-        number += 1;
-        let choice = g.paths.len() > 1;
-        if choice {
-            let s = if g.truncated {
-                format!(
-                    "Paragraph {number}: the first {} versions of many. Unlink a few to choose between them.",
-                    g.paths.len()
-                )
-            } else {
-                format!("Paragraph {number} has {} versions. Tick the ones to keep.", g.paths.len())
-            };
-            note(&mut items, &mut y, s);
-        }
-        // After the first version, what every version shares goes quiet, so the
-        // eye lands on what is different.
-        let mut uses: BTreeMap<Id, usize> = BTreeMap::new();
-        for id in g.paths.iter().flatten() {
-            *uses.entry(*id).or_default() += 1;
-        }
-        for (v, path) in g.paths.iter().enumerate() {
-            let indent = if choice { 40.0 } else { 0.0 };
-            let (job, segs) =
-                compose(app, path, blocks.len(), size, width - indent, |id| v > 0 && uses[&id] == g.paths.len());
-            let galley = ui.painter().layout_job(job);
-            let h = galley.size().y;
-            let at = pos2(left + indent, y + if choice { 12.0 } else { 0.0 });
-            items.push(Item::Block(blocks.len()));
-            blocks.push(Block { path: path.clone(), segs, galley, choice, fixed: g.truncated, at });
-            y += h + if choice { 36.0 } else { size * 1.1 };
-        }
-        y += if choice { size * 0.6 } else { 0.0 };
+    if resp.drag_started_by(PointerButton::Primary) {
+        app.checkpoint();
     }
-    let loose = groups.iter().filter(|g| g.loose).count();
-    if loose > 0 && !all_loose {
-        y += 6.0;
-        let s = if loose == 1 { "1 loose sentence is".into() } else { format!("{loose} loose sentences are") };
-        note(&mut items, &mut y, format!("{s} still on the canvas, not in the text."));
+    if resp.dragged_by(PointerButton::Primary) {
+        crate::canvas::shift(app, &s.nodes, resp.drag_delta());
+        ui.set_cursor_icon(CursorIcon::Grabbing);
     }
-
-    let sheet = Rect::from_min_max(pos2(left - 46.0, top), pos2(left + width + 46.0, y + 16.0));
-    ui.allocate_rect(Rect::from_min_max(origin, pos2(origin.x + full, sheet.bottom() + 90.0)), Sense::hover());
+    let r = (9.0 * z).clamp(3.0, 14.0);
     let p = ui.painter().clone();
-    let shade = alpha(Color32::BLACK, if th.dark { 0.3 } else { 0.12 });
-    p.add(egui::epaint::RectShape::filled(sheet.translate(vec2(2.0, 5.0)), 10.0, shade).with_blur_width(12.0));
-    p.rect_filled(sheet, 10.0, th.panel);
-    paint_grain(&p, &app.grain, sheet, 10.0, app.settings.grain * 0.22);
-    p.rect_stroke(sheet, 10.0, Stroke::new(1.0, th.outline), StrokeKind::Middle);
-
-    keys(app, ui, &blocks);
-    for item in items {
-        match item {
-            Item::Note(s, at) => {
-                p.text(at, Align2::LEFT_TOP, s, fonts::italic(15.5), th.muted);
-            }
-            Item::Block(i) => block(app, ui, &blocks[i], i, left, width, rects),
-        }
+    let shade = alpha(Color32::BLACK, if th.dark { 0.3 } else { 0.13 });
+    p.add(egui::epaint::RectShape::filled(s.rect.translate(vec2(2.0, 4.0) * z), r, shade).with_blur_width(9.0 * z));
+    p.rect_filled(s.rect, r, th.panel);
+    paint_grain(&p, &app.grain, s.rect, r, app.settings.grain * 0.22);
+    let chosen = app.review.selected.is_none() && app.canvas.sheet.is_some_and(|i| s.nodes.contains(&i));
+    let edge = if chosen { Stroke::new(2.0, th.accent) } else { Stroke::new(1.0, th.outline) };
+    p.rect_stroke(s.rect, r, edge, StrokeKind::Middle);
+    if let Some(n) = &s.note {
+        p.text(s.rect.min + vec2(PAD, 16.0) * z, Align2::LEFT_TOP, n, fonts::italic(15.0 * z), th.muted);
     }
-    mark_bar(app, ui, &blocks);
+    for b in &s.blocks {
+        block(app, ui, b, s, rects);
+    }
 }
 
-fn compose(
-    app: &App,
-    path: &Path,
-    index: usize,
-    size: f32,
-    wrap: f32,
-    shared: impl Fn(Id) -> bool,
-) -> (LayoutJob, Vec<Seg>) {
+fn compose(app: &App, path: &Path, size: f32, wrap: f32, shared: impl Fn(Id) -> bool) -> (LayoutJob, Vec<Seg>) {
     let th = &app.theme;
     let mut job = LayoutJob::default();
     job.wrap.max_width = wrap;
@@ -184,15 +181,15 @@ fn compose(
         }
         let mut node = node.clone();
         let len = node.text.chars().count();
-        if let Some((b, a, z)) = app.review.drag
-            && b == index
+        if let Some((b, a, z)) = &app.review.drag
+            && b == path
         {
-            let (a, z) = (a.min(z).max(n), a.max(z).min(n + len));
+            let (a, z) = ((*a).min(*z).max(n), (*a).max(*z).min(n + len));
             if a < z {
                 node.highlight(a - n..z - n);
             }
         }
-        let chosen = app.review.selected == Some((index, segs.len()));
+        let chosen = app.review.selected.as_ref().is_some_and(|s| s.0 == *path && s.1 == segs.len());
         let back = if chosen { alpha(th.accent, 0.24) } else { Color32::TRANSPARENT };
         app.append_text(&mut job, &node, size, back, shared(id));
         segs.push(Seg { id, chars: n..n + len });
@@ -214,66 +211,51 @@ fn seg_rect(b: &Block, s: &Seg) -> Rect {
     r.translate(b.at.to_vec2())
 }
 
-fn block(
-    app: &mut App,
-    ui: &mut Ui,
-    b: &Block,
-    i: usize,
-    left: f32,
-    width: f32,
-    rects: &mut std::collections::HashMap<Id, Rect>,
-) {
-    let th = app.theme.clone();
-    let text = Rect::from_min_size(b.at, vec2(width - (b.at.x - left), b.galley.size().y));
+fn block(app: &mut App, ui: &mut Ui, b: &Block, sheet: &Sheet, rects: &mut HashMap<Id, Rect>) {
+    let (th, z) = (app.theme.clone(), app.canvas.zoom);
+    let (left, right) = (sheet.rect.left() + PAD * z, sheet.rect.right() - PAD * z);
+    let text = Rect::from_min_max(b.at, pos2(right, b.at.y + b.galley.size().y));
     let ticked = !app.doc.unticked.contains(&b.path);
     if b.choice {
-        let frame =
-            Rect::from_min_max(pos2(left - 14.0, text.top() - 11.0), pos2(left + width + 14.0, text.bottom() + 11.0));
+        let frame = Rect::from_x_y_ranges(left..=right, text.y_range()).expand2(vec2(12.0, 11.0) * z);
         let fill = if ticked { mix(th.panel, th.accent, 0.05) } else { Color32::TRANSPARENT };
-        ui.painter().rect(
-            frame,
-            8.0,
-            fill,
-            Stroke::new(1.0, alpha(th.outline, if ticked { 0.9 } else { 0.35 })),
-            StrokeKind::Middle,
-        );
-        let square = Rect::from_min_size(pos2(left, text.top() + 4.0), Vec2::splat(19.0));
+        let line = Stroke::new(1.0, alpha(th.outline, if ticked { 0.9 } else { 0.35 }));
+        ui.painter().rect(frame, 7.0 * z, fill, line, StrokeKind::Middle);
+        let square = Rect::from_min_size(pos2(left, text.top() + 4.0 * z), Vec2::splat(18.0 * z));
         let r = ui.interact(
-            square.expand(9.0),
-            ui.scope_id().with(("tick", i)),
+            square.expand(8.0 * z),
+            egui::Id::unique(("tick", &b.path)),
             if b.fixed { Sense::hover() } else { Sense::click() },
         );
         r.widget_info(|| {
-            egui::WidgetInfo::selected(egui::Role::CheckBox, !b.fixed, ticked, format!("Keep version {}", i + 1))
+            let label = format!("Keep version {} of paragraph {}", b.version, sheet.number);
+            egui::WidgetInfo::selected(egui::Role::CheckBox, !b.fixed, ticked, label)
         });
-        ui.painter().rect(
-            square,
-            5.0,
-            if ticked { th.accent } else { th.panel },
-            Stroke::new(1.0, th.outline),
-            StrokeKind::Middle,
-        );
+        let fill = if ticked { th.accent } else { th.panel };
+        ui.painter().rect(square, 5.0 * z, fill, Stroke::new(1.0, th.outline), StrokeKind::Middle);
         if ticked {
             let c = square.center();
-            let line = vec![c + vec2(-4.5, 0.0), c + vec2(-1.2, 3.8), c + vec2(5.0, -4.2)];
-            ui.painter().line(line, Stroke::new(2.0, th.on_accent()));
+            let line = vec![c + vec2(-4.5, 0.0) * z, c + vec2(-1.2, 3.8) * z, c + vec2(5.0, -4.2) * z];
+            ui.painter().line(line, Stroke::new(2.0 * z.max(0.6), th.on_accent()));
         }
         if r.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+            app.checkpoint();
+            app.canvas.pick_sheet(sheet.root);
             if ticked {
                 app.doc.unticked.insert(b.path.clone());
             } else {
                 app.doc.unticked.remove(&b.path);
             }
             app.play(crate::audio::Sound::Tick);
-            app.touch();
         }
     }
     for s in &b.segs {
         rects.entry(s.id).or_insert_with(|| seg_rect(b, s));
     }
 
-    let resp =
-        ui.interact(text, ui.scope_id().with(("text", i)), Sense::click_and_drag()).on_hover_cursor(CursorIcon::Text);
+    let resp = ui
+        .interact(text, egui::Id::unique(("text", &b.path)), Sense::click_and_drag())
+        .on_hover_cursor(CursorIcon::Text);
     let whole: String = b.galley.job.text.clone();
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, whole.clone()));
     let mut p = ui.painter().clone();
@@ -284,10 +266,11 @@ fn block(
     if resp.drag_started()
         && let Some(q) = ui.input(|i| i.pointer.press_origin())
     {
-        app.review.drag = Some((i, char_at(q), char_at(q)));
+        app.canvas.pick_sheet(sheet.root);
+        app.review.drag = Some((b.path.clone(), char_at(q), char_at(q)));
         app.review.selected = None;
     }
-    if let (Some(q), Some(d)) = (resp.interact_pointer_pos(), app.review.drag.as_mut().filter(|d| d.0 == i)) {
+    if let (Some(q), Some(d)) = (resp.interact_pointer_pos(), app.review.drag.as_mut().filter(|d| d.0 == b.path)) {
         d.2 = char_at(q);
     }
     if resp.drag_stopped()
@@ -301,7 +284,9 @@ fn block(
             app.review.selected = None;
             highlight(app, b, &whole, c..c + 1);
         } else if resp.clicked() {
-            let hit = b.segs.iter().position(|s| s.chars.contains(&c) || s.chars.end == c).map(|s| (i, s));
+            app.canvas.pick_sheet(sheet.root);
+            let hit = b.segs.iter().position(|s| s.chars.contains(&c) || s.chars.end == c);
+            let hit = hit.map(|s| (b.path.clone(), s));
             app.review.selected = if hit == app.review.selected { None } else { hit };
         }
     }
@@ -361,29 +346,31 @@ fn clear(app: &mut App, id: Id) {
     n.highlights.clear();
 }
 
-fn keys(app: &mut App, ui: &Ui, blocks: &[Block]) {
-    if ui.ctx().egui_wants_keyboard_input() {
+fn keys(app: &mut App, ui: &Ui, sheets: &[Sheet]) {
+    if sheets.is_empty() || ui.ctx().egui_wants_keyboard_input() {
         return;
     }
     // Stop once at each sentence, even one that several versions share.
     let mut seen = HashSet::new();
     let mut stops = Vec::new();
-    for (i, b) in blocks.iter().enumerate() {
-        stops.extend(b.segs.iter().enumerate().filter(|(_, s)| seen.insert(s.id)).map(|(j, _)| (i, j)));
+    for (sheet, b) in sheets.iter().flat_map(|s| s.blocks.iter().map(move |b| (s, b))) {
+        stops.extend(b.segs.iter().enumerate().filter(|(_, s)| seen.insert(s.id)).map(|(j, s)| (sheet, b, j, s.id)));
     }
     let hit = |k| ui.input_mut(|i| i.consume_key(Modifiers::NONE, k));
-    let id_of = |s: (usize, usize)| blocks.get(s.0).and_then(|b| b.segs.get(s.1)).map(|s| s.id);
-    let current = app.review.selected.and_then(id_of);
-    let place = stops.iter().position(|s| id_of(*s) == current && current.is_some());
+    let current = chosen(app, sheets).map(|(b, s)| b.segs[s].id);
+    // With nothing chosen yet, start in the paragraph last clicked.
+    let first = stops.iter().position(|s| app.canvas.sheet.is_some_and(|i| s.0.nodes.contains(&i))).unwrap_or(0);
+    let place = stops.iter().position(|s| Some(s.3) == current);
     let to = if hit(Key::ArrowRight) || hit(Key::ArrowDown) {
-        Some(place.map_or(0, |p| (p + 1).min(stops.len().saturating_sub(1))))
+        Some(place.map_or(first, |p| (p + 1).min(stops.len().saturating_sub(1))))
     } else if hit(Key::ArrowLeft) || hit(Key::ArrowUp) {
-        Some(place.map_or(0, |p| p.saturating_sub(1)))
+        Some(place.map_or(first, |p| p.saturating_sub(1)))
     } else {
         None
     };
-    if let Some(s) = to.and_then(|i| stops.get(i)) {
-        app.review.selected = Some(*s);
+    if let Some((sheet, b, j, _)) = to.and_then(|i| stops.get(i)) {
+        app.canvas.pick_sheet(sheet.root);
+        app.review.selected = Some((b.path.clone(), *j));
         app.review.follow = true;
     }
     if hit(Key::Escape) {
@@ -401,23 +388,28 @@ fn keys(app: &mut App, ui: &Ui, blocks: &[Block]) {
     }
 }
 
+fn chosen<'a>(app: &App, sheets: &'a [Sheet]) -> Option<(&'a Block, usize)> {
+    let (path, s) = app.review.selected.as_ref()?;
+    let b = sheets.iter().flat_map(|s| &s.blocks).find(|b| b.path == *path)?;
+    (*s < b.segs.len()).then_some((b, *s))
+}
+
 /// Keep, rework, cut: under the chosen sentence.
-fn mark_bar(app: &mut App, ui: &Ui, blocks: &[Block]) {
-    let Some((b, s)) = app.review.selected else { return };
-    let Some(seg) = blocks.get(b).and_then(|b| b.segs.get(s)) else {
+fn mark_bar(app: &mut App, ui: &Ui, sheets: &[Sheet]) {
+    let Some((block, s)) = chosen(app, sheets) else {
         app.review.selected = None;
         return;
     };
-    let r = seg_rect(&blocks[b], seg);
+    let seg = &block.segs[s];
+    let r = seg_rect(block, seg);
     if std::mem::take(&mut app.review.follow) {
-        ui.scroll_to_rect(r.expand(70.0), None);
+        app.canvas.bring(r.expand(30.0));
     }
     if !r.intersects(ui.clip_rect()) {
         return;
     }
     // Below the whole paragraph, so it never covers what you are reading.
-    let block = &blocks[b];
-    let under = block.at.y + block.galley.size().y + if block.choice { 15.0 } else { 6.0 };
+    let under = block.at.y + block.galley.size().y + if block.choice { 15.0 } else { 8.0 } * app.canvas.zoom;
     let th = app.theme.clone();
     let id = seg.id;
     let node = &app.doc.nodes[&id];

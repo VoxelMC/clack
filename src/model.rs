@@ -49,6 +49,7 @@ pub struct Shelved {
     pub healed: Vec<(Id, Id)>,
 }
 
+/// How files from the first version said that every paragraph was clicked.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Stage {
     #[default]
@@ -64,9 +65,13 @@ pub struct Doc {
     #[serde(default)]
     pub shelf: Vec<Shelved>,
     pub next_id: Id,
-    #[serde(default)]
+    /// Read from older files only; `repair` turns it into `clicked`.
+    #[serde(default, skip_serializing)]
     pub stage: Stage,
-    /// Versions whose box is unticked in the current review.
+    /// Sentences whose paragraph is clicked together. Always whole paragraphs.
+    #[serde(default)]
+    pub clicked: BTreeSet<Id>,
+    /// Versions whose box is unticked, in paragraphs that are clicked.
     #[serde(default)]
     pub unticked: BTreeSet<Path>,
 }
@@ -195,6 +200,7 @@ impl Doc {
         let (parents, children) = (self.parents(id), self.children(id));
         let links: Vec<_> = self.links.iter().copied().filter(|l| l.0 == id || l.1 == id).collect();
         self.links.retain(|l| l.0 != id && l.1 != id);
+        self.clicked.remove(&id);
         let mut healed = Vec::new();
         for &p in &parents {
             for &c in &children {
@@ -227,7 +233,31 @@ impl Doc {
                 o.links.push((a, b));
             }
         }
+        self.spread_clicked();
         Some(s.id)
+    }
+
+    /// A paragraph is clicked as a whole, so what joins one is clicked too.
+    fn spread_clicked(&mut self) {
+        self.clicked.retain(|i| self.nodes.contains_key(i));
+        if !self.clicked.is_empty() {
+            for g in self.groups() {
+                if self.is_clicked(&g) {
+                    self.clicked.extend(&g.nodes);
+                }
+            }
+        }
+    }
+
+    pub fn is_clicked(&self, g: &Group) -> bool {
+        g.nodes.iter().any(|n| self.clicked.contains(n))
+    }
+
+    /// The paragraphs that make up the text. Loose sentences stay out, unless
+    /// they were clicked or there is nothing else.
+    pub fn in_text<'a>(&'a self, groups: &'a [Group]) -> impl Iterator<Item = &'a Group> {
+        let all_loose = groups.iter().all(|g| g.loose);
+        groups.iter().filter(move |g| !g.loose || all_loose || self.is_clicked(g))
     }
 
     /// Every paragraph on the canvas, in reading order: columns from left to
@@ -286,18 +316,22 @@ impl Doc {
         keyed.into_iter().map(|k| k.2).collect()
     }
 
-    /// Leaves review: ticked versions stay, everything only the unticked ones
-    /// used goes to the shelf. Returns how many sentences moved there.
-    pub fn apply_ticks(&mut self) -> usize {
+    /// Clicks one paragraph together, with every version ticked.
+    pub fn click(&mut self, g: &Group) {
+        self.unticked.retain(|p| !p.iter().any(|n| g.nodes.contains(n)));
+        self.clicked.extend(&g.nodes);
+    }
+
+    /// Breaks one paragraph apart: ticked versions stay, everything only the
+    /// unticked ones used goes to the shelf. Returns how many sentences moved.
+    pub fn clack(&mut self, g: &Group) -> usize {
         let before = self.shelf.len();
-        for g in self.groups() {
-            if g.truncated || g.paths.len() < 2 || !g.paths.iter().any(|p| self.unticked.contains(p)) {
-                continue;
-            }
+        if !g.truncated && g.paths.len() > 1 && g.paths.iter().any(|p| self.unticked.contains(p)) {
             let kept: Vec<Path> = g.paths.iter().filter(|p| !self.unticked.contains(*p)).cloned().collect();
-            self.keep_only(&g, &kept);
+            self.keep_only(g, &kept);
         }
-        self.unticked.clear();
+        self.unticked.retain(|p| !p.iter().any(|n| g.nodes.contains(n)));
+        self.clicked.retain(|n| !g.nodes.contains(n));
         self.shelf.len() - before
     }
 
@@ -377,7 +411,8 @@ impl Doc {
     }
 
     /// Lines the paragraphs up as columns, with versions side by side.
-    pub fn tidy(&mut self, height: &dyn Fn(Id) -> f32) {
+    /// `sheet` is how wide a paragraph is while it is clicked together.
+    pub fn tidy(&mut self, height: &dyn Fn(Id) -> f32, sheet: f32) {
         let groups = self.groups();
         let left = self.nodes.values().map(|n| n.pos[0]).fold(f32::INFINITY, f32::min);
         let top = self.nodes.values().map(|n| n.pos[1]).fold(f32::INFINITY, f32::min);
@@ -385,7 +420,7 @@ impl Doc {
             return;
         }
         let (mut x, mut loose_y) = (left, top);
-        for g in groups.iter().filter(|g| !g.loose) {
+        for g in groups.iter().filter(|g| !g.loose || self.is_clicked(g)).cloned().collect::<Vec<_>>() {
             let mut depth: HashMap<Id, usize> = HashMap::new();
             // Longest way in decides the row, so a link never points upwards.
             let mut order: Vec<Id> = Vec::new();
@@ -420,9 +455,9 @@ impl Doc {
                 }
                 y += row.iter().map(|&n| height(n)).fold(0.0, f32::max) + GAP_Y;
             }
-            x += width + GAP_X * 1.6;
+            x += if self.is_clicked(&g) { width.max(sheet) } else { width } + GAP_X * 1.6;
         }
-        for g in groups.iter().filter(|g| g.loose) {
+        for g in groups.iter().filter(|g| g.loose && !self.is_clicked(g)).cloned().collect::<Vec<_>>() {
             for id in &g.nodes {
                 self.nodes.get_mut(id).unwrap().pos = [x, loose_y];
                 loose_y += height(*id) + GAP_Y;
@@ -458,8 +493,7 @@ impl Doc {
     pub fn export(&self) -> String {
         let mut out = Vec::new();
         let groups = self.groups();
-        let all_loose = groups.iter().all(|g| g.loose);
-        for g in groups.iter().filter(|g| !g.loose || all_loose) {
+        for g in self.in_text(&groups) {
             for p in g.paths.iter().filter(|p| !self.unticked.contains(*p)) {
                 let s: Vec<&str> = p
                     .iter()
@@ -494,6 +528,17 @@ impl Doc {
         self.nodes.values().map(|n| n.text.split_whitespace().count()).sum()
     }
 
+    /// Words in one paragraph as it would be copied: fewest and most, over the
+    /// versions that are ticked.
+    pub fn words_in(&self, g: &Group) -> (usize, usize) {
+        let count = |p: &Path| -> usize {
+            let kept = p.iter().map(|i| &self.nodes[i]).filter(|n| n.mark != Mark::Cut);
+            kept.map(|n| n.text.split_whitespace().count()).sum()
+        };
+        let all: Vec<usize> = g.paths.iter().filter(|p| !self.unticked.contains(*p)).map(count).collect();
+        (all.iter().copied().min().unwrap_or(0), all.iter().copied().max().unwrap_or(0))
+    }
+
     /// Drops anything a damaged or hand-edited file could trip over.
     pub fn repair(&mut self) {
         let links = std::mem::take(&mut self.links);
@@ -510,6 +555,11 @@ impl Doc {
                 n.pos = [0.0, 0.0];
             }
         }
+        if std::mem::take(&mut self.stage) == Stage::Review {
+            let groups = self.groups();
+            self.clicked = self.in_text(&groups).flat_map(|g| g.nodes.iter().copied()).collect();
+        }
+        self.spread_clicked();
     }
 }
 
@@ -695,6 +745,57 @@ mod tests {
         d.groups().iter().flat_map(|g| g.paths.iter().map(words).collect::<Vec<_>>()).collect()
     }
 
+    fn clack_all(d: &mut Doc) -> usize {
+        d.groups().iter().map(|g| d.clack(g)).sum()
+    }
+
+    #[test]
+    fn paragraphs_click_and_clack_on_their_own() {
+        let mut d = fan();
+        d.import("X. Y.", [900.0, 0.0], 6);
+        let g = d.groups();
+        d.click(&g[0]);
+        d.click(&g[1]);
+        d.unticked = [g[0].paths[1].clone()].into();
+        assert_eq!(d.clack(&g[1]), 0);
+        assert_eq!((d.clicked.clone(), d.unticked.len()), (g[0].nodes.clone(), 1));
+        assert_eq!(d.clack(&g[0]), 1);
+        assert!(d.clicked.is_empty() && d.unticked.is_empty());
+    }
+
+    #[test]
+    fn a_paragraph_counts_its_own_words() {
+        let mut d = Doc::new("t");
+        d.import("One two. Three four five.\n\nSix seven. Eight.", [0.0, 0.0], 6);
+        let v = d.add_variant(2, 6);
+        d.nodes.get_mut(&v).unwrap().text = "Three.".into();
+        let g = d.groups();
+        assert_eq!((d.words_in(&g[0]), d.words_in(&g[1])), ((3, 5), (3, 3)));
+        d.unticked.insert(vec![1, v]);
+        d.nodes.get_mut(&1).unwrap().mark = Mark::Cut;
+        assert_eq!(d.words_in(&g[0]), (3, 3));
+    }
+
+    #[test]
+    fn a_sentence_put_back_joins_its_clicked_paragraph() {
+        let mut d = fan();
+        d.remove(3, true);
+        let g = d.groups();
+        d.click(&g[0]);
+        d.unshelve(0);
+        assert_eq!(d.clicked.len(), 5);
+    }
+
+    #[test]
+    fn older_files_open_with_their_paragraphs_clicked() {
+        let mut v = serde_json::to_value(fan()).unwrap();
+        v.as_object_mut().unwrap().remove("clicked");
+        v["stage"] = "Review".into();
+        let mut d: Doc = serde_json::from_value(v).unwrap();
+        d.repair();
+        assert_eq!((d.clicked.len(), d.stage), (5, Stage::Write));
+    }
+
     #[test]
     fn one_to_many_makes_every_version() {
         let g = fan().groups();
@@ -706,7 +807,7 @@ mod tests {
     fn only_ticked_versions_come_back() {
         let mut d = fan();
         d.unticked.insert(vec![1, 3, 5]);
-        assert_eq!(d.apply_ticks(), 1);
+        assert_eq!(clack_all(&mut d), 1);
         assert_eq!(texts(&d), ["A. B. E.", "A. D. E."].map(String::from).into());
         assert_eq!(d.shelf[0].node.text, "C.");
         assert!(d.unticked.is_empty());
@@ -719,7 +820,7 @@ mod tests {
         let mut d = fan();
         let before = texts(&d);
         d.unticked = d.groups()[0].paths.iter().cloned().collect();
-        assert_eq!(d.apply_ticks(), 5);
+        assert_eq!(clack_all(&mut d), 5);
         assert!(d.nodes.is_empty());
         while d.unshelve(0).is_some() {}
         assert_eq!(texts(&d), before);
@@ -735,7 +836,7 @@ mod tests {
             d.link(a, b);
         }
         d.unticked = [vec![1, 3, 5], vec![2, 3, 4]].into();
-        d.apply_ticks();
+        clack_all(&mut d);
         assert_eq!(texts(&d), ["A. C. D.", "B. C. E."].map(String::from).into());
     }
 
@@ -821,7 +922,7 @@ mod tests {
     fn tidy_never_overlaps() {
         let mut d = fan();
         d.import("X. Y.", [5.0, 5.0], 6);
-        d.tidy(&|_| 80.0);
+        d.tidy(&|_| 80.0, 500.0);
         let p: Vec<[f32; 2]> = d.nodes.values().map(|n| n.pos).collect();
         for (i, a) in p.iter().enumerate() {
             for b in &p[i + 1..] {
@@ -844,6 +945,6 @@ mod tests {
         let g = d.groups();
         assert!(g[0].truncated && g[0].paths.len() == MAX_VARIANTS);
         d.unticked.insert(g[0].paths[0].clone());
-        assert_eq!(d.apply_ticks(), 0);
+        assert_eq!(clack_all(&mut d), 0);
     }
 }
