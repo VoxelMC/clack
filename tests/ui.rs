@@ -574,6 +574,35 @@ fn copy_takes_whatever_is_in_hand() {
 }
 
 #[test]
+fn a_paragraph_can_be_done() {
+    let (mut h, _) = with(fan());
+    settle(&mut h);
+    h.get_by_label("Paragraph 2 is done").click();
+    settle(&mut h);
+    h.get_by_label("1 of 2 done");
+    let total = h.state().doc.words();
+    h.get_by_label(&format!("{total} words · 13 happy · {} WIP", total - 13));
+    shot(&mut h, "done");
+    // Still done once clicked, and the keys work on the one in hand.
+    h.get_by_label("Click paragraph 2").click();
+    settle(&mut h);
+    h.get_by_label("1 of 2 done");
+    let card = h.state().canvas.card_rect(&h.state().doc, 1).center();
+    click(&mut h, card);
+    key(&mut h, Modifiers::COMMAND, Key::D);
+    settle(&mut h);
+    h.get_by_label("All done");
+    h.get_by_label_contains("0 WIP");
+    shot(&mut h, "all-done");
+    h.get_by_label("Paragraph 1 is done").click();
+    settle(&mut h);
+    h.get_by_label("1 of 2 done");
+    key(&mut h, Modifiers::COMMAND, Key::Z);
+    settle(&mut h);
+    h.get_by_label("All done");
+}
+
+#[test]
 fn the_cross_removes_a_card() {
     let (mut h, _) = with(fan());
     settle(&mut h);
@@ -763,9 +792,9 @@ fn nothing_random_crashes_it() {
                     key(&mut h, m, k[roll(7) as usize]);
                 }
                 _ => {
-                    let k = [Key::Enter, Key::Z, Key::Y, Key::L, Key::J, Key::F, Key::A, Key::Num9, Key::G];
+                    let k = [Key::Enter, Key::Z, Key::Y, Key::L, Key::J, Key::F, Key::A, Key::Num9, Key::G, Key::D];
                     let m = if roll(3) == 0 { Modifiers::SHIFT } else { Modifiers::NONE };
-                    key(&mut h, Modifiers::COMMAND | m, k[roll(9) as usize]);
+                    key(&mut h, Modifiers::COMMAND | m, k[roll(10) as usize]);
                 }
             }));
             assert!(done.is_ok(), "{trace}");

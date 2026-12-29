@@ -482,6 +482,19 @@ impl App {
         self.turn(ctx, None, on);
     }
 
+    fn done_here(&mut self, ctx: &Context) {
+        let groups = self.groups();
+        let here = self.canvas.here();
+        let g = here.and_then(|id| groups.iter().find(|g| g.nodes.contains(&id)));
+        match (here, g) {
+            (Some(id), Some(g)) if !g.loose || self.doc.is_clicked(g) => {
+                self.canvas.para = Some((id, canvas::Para::Done));
+            }
+            (Some(_), _) => self.say(ctx, "Link it to another sentence first", false),
+            _ => self.say(ctx, "Choose a paragraph first", false),
+        }
+    }
+
     /// Clicks or clacks only the paragraph in hand.
     fn turn_here(&mut self, ctx: &Context) {
         match self.canvas.here() {
@@ -705,6 +718,9 @@ impl App {
         } else if hit(cmd, Key::Enter) {
             self.turn_all(&ctx);
         }
+        if hit(cmd, Key::D) {
+            self.done_here(&ctx);
+        }
         if hit(cmd, Key::J) {
             self.next_fix(&ctx);
         }
@@ -924,11 +940,21 @@ impl App {
         let bar = ui.max_rect();
         let writing = !self.all_clicked();
         ui.horizontal_centered(|ui| {
+            let groups = self.groups();
             let words = self.doc.words();
-            ui.label(
-                egui::RichText::new(format!("{words} {}", if words == 1 { "word" } else { "words" }))
-                    .color(self.theme.muted),
-            );
+            let mut text = format!("{words} {}", if words == 1 { "word" } else { "words" });
+            if words > 0 {
+                let happy = self.doc.happy_words(&groups);
+                text += &format!(" · {happy} happy · {} WIP", words - happy);
+            }
+            ui.label(egui::RichText::new(text).color(self.theme.muted))
+                .on_hover_text("Happy words are in paragraphs you marked as done. The rest are work in progress.");
+            let done = self.doc.in_text(&groups).filter(|g| self.doc.is_done(g)).count();
+            if done > 0 {
+                let all = self.doc.in_text(&groups).count();
+                let text = if done == all { "All done".into() } else { format!("{done} of {all} done") };
+                ui.label(egui::RichText::new(text).color(self.theme.text));
+            }
             let fix = self.doc.to_fix().len();
             if fix > 0 && ui.button(format!("{fix} to fix")).on_hover_text("Go to the next one").clicked() {
                 self.next_fix(&ctx);
@@ -1143,6 +1169,7 @@ impl App {
                     "Click or clack this paragraph",
                     ctx.format_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::SHIFT, Key::Enter)),
                 ),
+                ("Mark this paragraph as done", c(Key::D)),
                 ("New sentence", "Double-click".into()),
                 ("Next sentence, or split at the cursor", "Enter".into()),
                 ("Try it another way", "Shift+Enter".into()),

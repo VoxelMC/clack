@@ -11,6 +11,8 @@ A writing app where every sentence is a card. Lay your thoughts out on a canvas,
 
 Every paragraph has a bar on top with its ¶ number and its own Click or Clack button, so you can read one while the rest are still cards. ⇧⌘↩ (Ctrl+Shift+Enter) does the same for the paragraph you're in. The bar counts its words, and gives a range when the versions differ. Drag the bar, or the edge of a clicked paragraph, to move it.
 
+The round tick on the bar (⌘D) marks a paragraph as done and turns its bar green. It stays done if you reword it, but not if you add a sentence. The bottom bar counts how many are done, and splits the total word count into happy words (in done paragraphs) and WIP (everything else, loose cards included).
+
 The × in a card's corner removes it and joins up what's on either side. Removed sentences go to the **Shelf**, and so do versions you don't keep. You can put any of them back.
 
 A paragraph has a × of its own, which moves all of it to the Shelf. The … beside it, or a right-click, opens a menu to copy its text, duplicate it, join it onto the paragraph before, recolour it, tidy its cards, clear its marks or unlink its sentences.

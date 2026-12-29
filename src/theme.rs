@@ -201,6 +201,13 @@ impl Theme {
         self.cards[i as usize % CARD_HUES]
     }
 
+    /// The bar of a paragraph that is done: as green as its text can bear.
+    pub fn done(&self) -> Color32 {
+        let most = if self.dark { 34 } else { 50 };
+        let shade = |n: u8| mix(self.panel, self.green, f32::from(n) / 100.0);
+        (10..=most).rev().step_by(2).map(shade).find(|c| contrast(self.text, *c) >= 4.6).unwrap_or(shade(10))
+    }
+
     pub fn marker(&self) -> Color32 {
         alpha(self.yellow, if self.dark { 0.38 } else { 0.55 })
     }
@@ -325,6 +332,7 @@ mod tests {
     #[test]
     fn text_is_readable_everywhere() {
         for t in all() {
+            assert!(contrast(t.text, t.done()) >= 4.5, "{} done {}", t.name, contrast(t.text, t.done()));
             for c in t.cards.iter().chain([&t.bg, &t.panel]) {
                 assert!(contrast(t.text, *c) >= 5.9, "{} {:?} {}", t.name, c, contrast(t.text, *c));
             }

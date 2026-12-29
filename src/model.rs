@@ -37,6 +37,9 @@ pub struct Node {
     /// An unlinked sentence that should still count as a paragraph.
     #[serde(default)]
     pub solo: bool,
+    /// Its paragraph was marked done with this sentence in it.
+    #[serde(default)]
+    pub done: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -245,6 +248,21 @@ impl Doc {
                 if self.is_clicked(&g) {
                     self.clicked.extend(&g.nodes);
                 }
+            }
+        }
+    }
+
+    /// Marked done, and nothing has been added since. Empty cards don't count,
+    /// and neither does a sentence on its own.
+    pub fn is_done(&self, g: &Group) -> bool {
+        let mut written = g.nodes.iter().map(|n| &self.nodes[n]).filter(|n| !n.text.trim().is_empty()).peekable();
+        (!g.loose || self.is_clicked(g)) && written.peek().is_some() && written.all(|n| n.done)
+    }
+
+    pub fn set_done(&mut self, g: &Group, done: bool) {
+        for id in &g.nodes {
+            if let Some(n) = self.nodes.get_mut(id) {
+                n.done = done;
             }
         }
     }
@@ -659,6 +677,13 @@ impl Doc {
         self.nodes.values().map(|n| n.text.split_whitespace().count()).sum()
     }
 
+    /// Words in the paragraphs that are done. The rest of `words` is still
+    /// being worked on.
+    pub fn happy_words(&self, groups: &[Group]) -> usize {
+        let done = groups.iter().filter(|g| self.is_done(g)).flat_map(|g| &g.nodes);
+        done.map(|n| self.nodes[n].text.split_whitespace().count()).sum()
+    }
+
     /// Words in one paragraph as it would be copied: fewest and most, over the
     /// versions that are ticked.
     pub fn words_in(&self, g: &Group) -> (usize, usize) {
@@ -939,6 +964,31 @@ mod tests {
         assert_eq!(d.find("it's").len(), 1);
         assert_eq!(d.find("é"), vec![(3, 0..1)]);
         assert!(d.find(" ").is_empty() && d.find("").is_empty() && d.find("zebra").is_empty());
+    }
+
+    #[test]
+    fn done_lasts_until_something_is_added() {
+        let mut d = Doc::new("t");
+        d.import("One. Two.\n\nThree. Four.", [0.0, 0.0], 6);
+        let g = d.groups();
+        d.set_done(&g[0], true);
+        assert!(d.is_done(&g[0]) && !d.is_done(&g[1]));
+        assert_eq!((d.happy_words(&g), d.words()), (2, 4));
+        // Rewording, clicking and an empty card change nothing.
+        d.nodes.get_mut(&1).unwrap().set_text("One, reworded.".into());
+        d.click(&g[0]);
+        d.clack(&g[0]);
+        let new = d.insert_after(2, "", 50.0);
+        assert!(d.is_done(&d.groups()[0]));
+        d.nodes.get_mut(&new).unwrap().text = "More.".into();
+        assert!(!d.is_done(&d.groups()[0]));
+        // Joined to one that isn't done, it isn't either.
+        d.remove(new, false);
+        let g = d.groups();
+        assert!(d.is_done(&g[0]));
+        d.join(&g[0], &g[1], &|_| 50.0);
+        assert!(!d.is_done(&d.groups()[0]));
+        assert_eq!(d.happy_words(&d.groups()), 0);
     }
 
     #[test]

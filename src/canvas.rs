@@ -672,17 +672,22 @@ fn bars(app: &mut App, ui: &mut Ui, sheets: &[Sheet]) {
         let p = ui.painter().clone();
         let round = if sheet.is_some() { (9.0 * z).clamp(3.0, 14.0) } else { (7.0 * z).clamp(2.0, 12.0) };
         let round = egui::CornerRadius { sw: Default::default(), se: Default::default(), ..round.into() };
-        let tint = if resp.hovered() { 0.75 } else { 0.5 };
+        let done = app.doc.is_done(&g);
+        let fill = if done {
+            th.done()
+        } else {
+            mix(th.panel, th.card(app.doc.nodes[&root].color), if resp.hovered() { 0.75 } else { 0.5 })
+        };
         let shade = alpha(Color32::BLACK, if th.dark { 0.30 } else { 0.13 });
         let shadow = bar.translate(vec2(1.5, 3.0) * z);
         p.add(egui::epaint::RectShape::filled(shadow, round, shade).with_blur_width(5.0 * z));
-        p.rect_filled(bar, round, mix(th.panel, th.card(app.doc.nodes[&root].color), tint));
+        p.rect_filled(bar, round, fill);
         paint_grain(&p, &app.grain, bar, round, app.settings.grain * 0.35);
         p.rect_stroke(bar, round, Stroke::new(1.0, th.outline), StrokeKind::Middle);
 
         // Buttons from the right, as many as there is room to use.
         let size = 14.0 * z;
-        let quiet = mix(th.muted, th.text, 0.45);
+        let quiet = if done { th.text } else { mix(th.muted, th.text, 0.45) };
         let mut right = bar.right() - 5.0 * z;
         if z > 0.4 {
             for (i, name) in ["Remove", "More for"].into_iter().enumerate() {
@@ -726,7 +731,37 @@ fn bars(app: &mut App, ui: &mut Ui, sheets: &[Sheet]) {
         }
 
         // The longest description that fits.
-        let left = bar.left() + 10.0 * z;
+        let mut left = bar.left() + 10.0 * z;
+        if z > 0.4 {
+            let at = pos2(left + 6.5 * z, bar.center().y);
+            let b = ui.interact(
+                Rect::from_center_size(at, Vec2::splat(21.0 * z)),
+                ui.scope_id().with(("done", root)),
+                Sense::click(),
+            );
+            b.widget_info(|| {
+                egui::WidgetInfo::selected(egui::Role::CheckBox, true, done, format!("Paragraph {n} is done"))
+            });
+            let fill = if done { th.green } else { th.panel };
+            let edge = if b.hovered() { Stroke::new(1.8, th.text) } else { Stroke::new(1.0, th.outline) };
+            p.circle(at, 7.0 * z, fill, edge);
+            if done || b.hovered() {
+                let ink = if !done {
+                    quiet
+                } else if crate::theme::contrast(Color32::BLACK, th.green) > 5.0 {
+                    Color32::BLACK
+                } else {
+                    Color32::WHITE
+                };
+                let tick = vec![at + vec2(-3.2, 0.2) * z, at + vec2(-0.9, 2.7) * z, at + vec2(3.4, -2.7) * z];
+                p.line(tick, Stroke::new(1.6 * z.max(0.6), ink));
+            }
+            let hint = if done { "Not done after all" } else { "Mark as done" };
+            if b.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(hint).clicked() {
+                app.canvas.para = Some((root, Para::Done));
+            }
+            left = at.x + 13.0 * z;
+        }
         let color = if resp.hovered() { th.text } else { quiet };
         for text in [full, format!("¶ {n}{words}"), format!("¶ {n}")] {
             let gal = p.layout_no_wrap(text, fonts::italic(size.max(8.5)), color);
@@ -753,6 +788,7 @@ fn cross(p: &egui::Painter, at: Pos2, x: f32, ink: Color32) {
 pub enum Para {
     Pick,
     Turn,
+    Done,
     Copy,
     Duplicate,
     Join,
@@ -780,6 +816,7 @@ pub fn paragraph_menu(app: &mut App, ui: &mut Ui, root: Id) {
     let join = if i > 0 { format!("Join onto ¶ {i}") } else { String::new() };
     for (on, text, what) in [
         (true, if clicked { "Clack it apart" } else { "Click it together" }, Para::Turn),
+        (true, if app.doc.is_done(g) { "Not done after all" } else { "Mark as done" }, Para::Done),
         (true, "Copy its text", Para::Copy),
         (true, "Duplicate", Para::Duplicate),
         (i > 0, join.as_str(), Para::Join),
@@ -841,6 +878,12 @@ fn whole(app: &mut App, ctx: &Context, root: Id, what: Para) {
         Para::Turn => {
             let on = !app.doc.is_clicked(g);
             app.turn(ctx, Some(root), on);
+        }
+        Para::Done => {
+            let done = !app.doc.is_done(g);
+            app.checkpoint();
+            app.doc.set_done(g, done);
+            app.play(Sound::Tick);
         }
         Para::Copy => {
             ctx.copy_text(app.doc.text_of(g));
