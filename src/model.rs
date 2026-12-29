@@ -318,7 +318,7 @@ impl Doc {
 
     /// Clicks one paragraph together, with every version ticked.
     pub fn click(&mut self, g: &Group) {
-        self.unticked.retain(|p| !p.iter().any(|n| g.nodes.contains(n)));
+        self.forget_ticks(g);
         self.clicked.extend(&g.nodes);
     }
 
@@ -330,7 +330,7 @@ impl Doc {
             let kept: Vec<Path> = g.paths.iter().filter(|p| !self.unticked.contains(*p)).cloned().collect();
             self.keep_only(g, &kept);
         }
-        self.unticked.retain(|p| !p.iter().any(|n| g.nodes.contains(n)));
+        self.forget_ticks(g);
         self.clicked.retain(|n| !g.nodes.contains(n));
         self.shelf.len() - before
     }
@@ -489,25 +489,123 @@ impl Doc {
         ids
     }
 
-    /// Paragraphs as plain text: ticked versions only, without cut sentences.
+    /// One paragraph as plain text: ticked versions, without cut sentences.
+    pub fn text_of(&self, g: &Group) -> String {
+        let version = |p: &Path| {
+            let kept = p.iter().map(|id| &self.nodes[id]).filter(|n| n.mark != Mark::Cut);
+            let s: Vec<&str> = kept.map(|n| n.text.trim()).filter(|t| !t.is_empty()).collect();
+            s.join(" ")
+        };
+        let all: Vec<String> = g.paths.iter().filter(|p| !self.unticked.contains(*p)).map(version).collect();
+        all.into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n\n")
+    }
+
+    /// Every paragraph as plain text.
     pub fn export(&self) -> String {
-        let mut out = Vec::new();
         let groups = self.groups();
-        for g in self.in_text(&groups) {
-            for p in g.paths.iter().filter(|p| !self.unticked.contains(*p)) {
-                let s: Vec<&str> = p
-                    .iter()
-                    .map(|id| &self.nodes[id])
-                    .filter(|n| n.mark != Mark::Cut)
-                    .map(|n| n.text.trim())
-                    .filter(|t| !t.is_empty())
-                    .collect();
-                if !s.is_empty() {
-                    out.push(s.join(" "));
-                }
+        let all: Vec<String> = self.in_text(&groups).map(|g| self.text_of(g)).filter(|s| !s.is_empty()).collect();
+        all.join("\n\n")
+    }
+
+    fn forget_ticks(&mut self, g: &Group) {
+        self.unticked.retain(|p| !p.iter().any(|n| g.nodes.contains(n)));
+    }
+
+    /// Moves a whole paragraph to the shelf, links and all.
+    pub fn remove_group(&mut self, g: &Group) {
+        self.keep_only(g, &[]);
+        self.forget_ticks(g);
+        self.clicked.retain(|n| !g.nodes.contains(n));
+    }
+
+    /// Shelved sentences that were linked to each other, however far along.
+    pub fn shelf_groups(&self) -> Vec<BTreeSet<Id>> {
+        let mut near: HashMap<Id, Vec<Id>> = self.shelf.iter().map(|s| (s.id, Vec::new())).collect();
+        for &(a, b) in self.shelf.iter().flat_map(|s| &s.links) {
+            if near.contains_key(&a) && near.contains_key(&b) {
+                near.get_mut(&a).unwrap().push(b);
+                near.get_mut(&b).unwrap().push(a);
             }
         }
-        out.join("\n\n")
+        let (mut seen, mut all) = (HashSet::new(), Vec::new());
+        for s in &self.shelf {
+            let (mut found, mut stack) = (BTreeSet::new(), vec![s.id]);
+            while let Some(n) = stack.pop() {
+                if seen.insert(n) {
+                    found.insert(n);
+                    stack.extend(&near[&n]);
+                }
+            }
+            if !found.is_empty() {
+                all.push(found);
+            }
+        }
+        all
+    }
+
+    /// Puts back a sentence and everything on the shelf it was linked to.
+    pub fn unshelve_with(&mut self, id: Id) {
+        for id in self.shelf_groups().into_iter().find(|g| g.contains(&id)).unwrap_or_default() {
+            if let Some(i) = self.shelf.iter().position(|s| s.id == id) {
+                self.unshelve(i);
+            }
+        }
+    }
+
+    /// Copies a paragraph, `by` further across. Returns the new sentences.
+    pub fn duplicate(&mut self, g: &Group, by: f32) -> BTreeSet<Id> {
+        let mut new: BTreeMap<Id, Id> = BTreeMap::new();
+        for id in &g.nodes {
+            let mut n = self.nodes[id].clone();
+            n.pos[0] += by;
+            let copy = self.add("", n.pos, n.color);
+            self.nodes.insert(copy, n);
+            new.insert(*id, copy);
+        }
+        let links: Vec<_> = self.links.iter().filter_map(|(a, b)| Some((*new.get(a)?, *new.get(b)?))).collect();
+        self.links.extend(links);
+        if self.is_clicked(g) {
+            self.clicked.extend(new.values());
+        }
+        new.into_values().collect()
+    }
+
+    /// Runs one paragraph straight on from another, and moves it underneath.
+    pub fn join(&mut self, first: &Group, then: &Group, height: &dyn Fn(Id) -> f32) {
+        let ends: Vec<Id> = first.nodes.iter().copied().filter(|n| self.children(*n).is_empty()).collect();
+        let starts: Vec<Id> = then.nodes.iter().copied().filter(|n| self.parents(*n).is_empty()).collect();
+        let (Some(end), Some(start)) = (ends.first(), starts.first()) else { return };
+        let bottom = first.nodes.iter().map(|n| self.nodes[n].pos[1] + height(*n)).fold(f32::NEG_INFINITY, f32::max);
+        let top = then.nodes.iter().map(|n| self.nodes[n].pos[1]).fold(f32::INFINITY, f32::min);
+        let by = [self.nodes[end].pos[0] - self.nodes[start].pos[0], bottom + GAP_Y - top];
+        for id in &then.nodes {
+            let n = self.nodes.get_mut(id).unwrap();
+            n.pos = [n.pos[0] + by[0], n.pos[1] + by[1]];
+        }
+        for &a in &ends {
+            for &b in &starts {
+                self.link(a, b);
+            }
+        }
+        self.forget_ticks(first);
+        self.forget_ticks(then);
+        self.spread_clicked();
+    }
+
+    /// Takes every link out of a paragraph, leaving its sentences loose.
+    pub fn unlink_all(&mut self, g: &Group) {
+        self.links.retain(|l| !g.nodes.contains(&l.0));
+        self.forget_ticks(g);
+        self.clicked.retain(|n| !g.nodes.contains(n));
+    }
+
+    /// Lines up the cards of one paragraph and leaves the rest alone.
+    pub fn tidy_group(&mut self, g: &Group, height: &dyn Fn(Id) -> f32) {
+        let mut part = Doc::new("");
+        part.nodes = g.nodes.iter().map(|id| (*id, self.nodes[id].clone())).collect();
+        part.links = self.links.iter().copied().filter(|l| g.nodes.contains(&l.0)).collect();
+        part.tidy(height, 0.0);
+        self.nodes.append(&mut part.nodes);
     }
 
     /// Sentences that still need attention, in reading order.
@@ -752,7 +850,7 @@ mod tests {
     #[test]
     fn paragraphs_click_and_clack_on_their_own() {
         let mut d = fan();
-        d.import("X. Y.", [900.0, 0.0], 6);
+        d.import("Exes. Whys.", [900.0, 0.0], 6);
         let g = d.groups();
         d.click(&g[0]);
         d.click(&g[1]);
@@ -761,6 +859,42 @@ mod tests {
         assert_eq!((d.clicked.clone(), d.unticked.len()), (g[0].nodes.clone(), 1));
         assert_eq!(d.clack(&g[0]), 1);
         assert!(d.clicked.is_empty() && d.unticked.is_empty());
+    }
+
+    #[test]
+    fn a_removed_paragraph_returns_whole() {
+        let mut d = fan();
+        d.import("Exes. Whys.", [900.0, 0.0], 6);
+        let before = texts(&d);
+        let g = d.groups();
+        d.click(&g[0]);
+        d.remove_group(&g[0]);
+        d.remove_group(&g[1]);
+        assert!(d.nodes.is_empty() && d.links.is_empty() && d.clicked.is_empty());
+        assert_eq!((d.shelf.len(), d.shelf_groups().iter().map(|g| g.len()).collect::<Vec<_>>()), (7, vec![5, 2]));
+        d.unshelve_with(3);
+        assert_eq!((d.nodes.len(), d.shelf.len()), (5, 2));
+        d.unshelve_with(6);
+        assert_eq!(texts(&d), before);
+    }
+
+    #[test]
+    fn duplicate_join_and_unlink_whole_paragraphs() {
+        let mut d = fan();
+        d.click(&d.groups()[0].clone());
+        let new = d.duplicate(&d.groups()[0].clone(), 900.0);
+        assert_eq!((new.len(), d.clicked.len(), d.groups().len()), (5, 10, 2));
+        assert_eq!(texts(&d).len(), 3);
+        let mut d = Doc::new("t");
+        d.import("One. Two.\n\nThree. Four.", [0.0, 0.0], 6);
+        let g = d.groups();
+        d.click(&g[0]);
+        d.join(&g[0], &g[1], &|_| 50.0);
+        assert_eq!((d.export().as_str(), d.clicked.len()), ("One. Two. Three. Four.", 4));
+        assert!(d.nodes[&3].pos[1] >= d.nodes[&2].pos[1] + 50.0);
+        let g = d.groups();
+        d.unlink_all(&g[0]);
+        assert!(d.links.is_empty() && d.clicked.is_empty() && d.nodes.len() == 4);
     }
 
     #[test]
@@ -921,7 +1055,7 @@ mod tests {
     #[test]
     fn tidy_never_overlaps() {
         let mut d = fan();
-        d.import("X. Y.", [5.0, 5.0], 6);
+        d.import("Exes. Whys.", [5.0, 5.0], 6);
         d.tidy(&|_| 80.0, 500.0);
         let p: Vec<[f32; 2]> = d.nodes.values().map(|n| n.pos).collect();
         for (i, a) in p.iter().enumerate() {

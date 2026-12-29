@@ -54,6 +54,15 @@ pub struct Sheet {
     blocks: Vec<Block>,
 }
 
+impl Sheet {
+    pub fn slide(&mut self, by: Vec2) {
+        self.rect = self.rect.translate(by);
+        for b in &mut self.blocks {
+            b.at += by;
+        }
+    }
+}
+
 /// How wide a sheet is on the canvas, before zoom.
 pub fn width(app: &App) -> f32 {
     app.settings.font_size * 30.0 + PAD * 2.0
@@ -140,6 +149,7 @@ fn sheet(app: &mut App, ui: &mut Ui, s: &Sheet, rects: &mut HashMap<Id, Rect>) {
         crate::canvas::shift(app, &s.nodes, resp.drag_delta());
         ui.set_cursor_icon(CursorIcon::Grabbing);
     }
+    resp.context_menu(|ui| crate::canvas::paragraph_menu(app, ui, s.root));
     let r = (9.0 * z).clamp(3.0, 14.0);
     let p = ui.painter().clone();
     let shade = alpha(Color32::BLACK, if th.dark { 0.3 } else { 0.13 });
@@ -256,6 +266,7 @@ fn block(app: &mut App, ui: &mut Ui, b: &Block, sheet: &Sheet, rects: &mut HashM
     let resp = ui
         .interact(text, egui::Id::unique(("text", &b.path)), Sense::click_and_drag())
         .on_hover_cursor(CursorIcon::Text);
+    resp.context_menu(|ui| crate::canvas::paragraph_menu(app, ui, sheet.root));
     let whole: String = b.galley.job.text.clone();
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, whole.clone()));
     let mut p = ui.painter().clone();
@@ -263,7 +274,7 @@ fn block(app: &mut App, ui: &mut Ui, b: &Block, sheet: &Sheet, rects: &mut HashM
     p.galley(b.at, b.galley.clone(), th.text);
 
     let char_at = |q: Pos2| b.galley.cursor_from_pos(q - b.at).index.0;
-    if resp.drag_started()
+    if resp.drag_started_by(PointerButton::Primary)
         && let Some(q) = ui.input(|i| i.pointer.press_origin())
     {
         app.canvas.pick_sheet(sheet.root);
@@ -372,6 +383,12 @@ fn keys(app: &mut App, ui: &Ui, sheets: &[Sheet]) {
         app.canvas.pick_sheet(sheet.root);
         app.review.selected = Some((b.path.clone(), *j));
         app.review.follow = true;
+    }
+    if app.review.selected.is_none()
+        && let Some(id) = app.canvas.sheet.filter(|i| app.doc.clicked.contains(i))
+        && (hit(Key::Delete) || hit(Key::Backspace))
+    {
+        app.canvas.para = Some((id, crate::canvas::Para::Remove));
     }
     if hit(Key::Escape) {
         app.review.selected = None;

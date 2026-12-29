@@ -255,6 +255,62 @@ fn a_clicked_paragraph_makes_room_and_moves() {
 }
 
 #[test]
+fn a_paragraph_has_a_menu_and_a_cross() {
+    let (mut h, _) = with(fan());
+    settle(&mut h);
+    h.get_by_label("Remove paragraph 2").click();
+    settle(&mut h);
+    assert_eq!((h.state().doc.nodes.len(), h.state().doc.shelf.len()), (5, 2));
+    h.get_by_label("Shelf (2)").click();
+    settle(&mut h);
+    shot(&mut h, "shelf");
+    h.get_all_by_label("Put all 2 linked back").next().unwrap().click();
+    settle(&mut h);
+    assert_eq!(h.state().doc.groups().len(), 2);
+    h.get_all_by_label("Shelf").next().unwrap().click();
+    settle(&mut h);
+
+    // The menu on cards.
+    h.get_by_label("More for paragraph 2").click();
+    settle(&mut h);
+    shot(&mut h, "menu-cards");
+    h.get_by_label("Duplicate").click();
+    settle(&mut h);
+    shot(&mut h, "duplicated");
+    assert_eq!((h.state().doc.groups().len(), h.state().doc.nodes.len()), (3, 9));
+    h.get_by_label("More for paragraph 3").click();
+    settle(&mut h);
+    h.get_by_label("Join onto ¶ 2").click();
+    settle(&mut h);
+    shot(&mut h, "joined");
+    let line = "I moved there in the spring. I told everyone it was for work.";
+    assert!(h.state().doc.export().ends_with(&format!("{line} {line}")));
+
+    // The same menu on a clicked one, by right-clicking its text.
+    h.get_by_label("Click paragraph 2").click();
+    settle(&mut h);
+    let id = *h.state().doc.clicked.first().unwrap();
+    let pos = h.state().sentence_rects[&id].center();
+    for pressed in [true, false] {
+        h.event(Event::PointerMoved(pos));
+        h.event(Event::PointerButton { pos, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE });
+        h.step();
+    }
+    settle(&mut h);
+    shot(&mut h, "menu-sheet");
+    h.get_by_label("Colour 5").click();
+    settle(&mut h);
+    let d = &h.state().doc;
+    assert!(d.clicked.iter().all(|i| d.nodes[i].color == 4) && d.clicked.len() == 4);
+    // Delete works on the one in hand.
+    key(&mut h, Modifiers::NONE, Key::Delete);
+    settle(&mut h);
+    assert_eq!((h.state().doc.nodes.len(), h.state().doc.clicked.len()), (5, 0));
+    key(&mut h, Modifiers::COMMAND, Key::Z);
+    assert_eq!((h.state().doc.nodes.len(), h.state().doc.clicked.len()), (9, 4));
+}
+
+#[test]
 fn the_cross_removes_a_card() {
     let (mut h, _) = with(fan());
     settle(&mut h);

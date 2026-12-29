@@ -35,6 +35,8 @@ pub struct State {
     reveal: Option<Id>,
     /// Somewhere on screen to ease over to.
     show: Option<Rect>,
+    /// Chosen from a paragraph's menu or buttons, by its first sentence.
+    pub para: Option<(Id, Para)>,
     /// A sentence in the clicked paragraph last touched.
     pub sheet: Option<Id>,
 }
@@ -56,6 +58,7 @@ impl Default for State {
             glide: None,
             reveal: None,
             show: None,
+            para: None,
             sheet: None,
         }
     }
@@ -183,6 +186,9 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     labels(app, ui, &sheets);
     flying(app, ui);
     marquee(app, ui, &bg);
+    if let Some((root, what)) = app.canvas.para.take() {
+        whole(app, ui.ctx(), root, what);
+    }
 
     if app.doc.nodes.is_empty() {
         let p = ui.painter();
@@ -238,6 +244,12 @@ fn sheets(app: &mut App, ctx: &Context) -> Vec<Sheet> {
     let shown = groups.iter().filter(|g| !g.loose || app.doc.is_clicked(g)).enumerate();
     let mut all: Vec<Sheet> =
         shown.filter(|(_, g)| app.doc.is_clicked(g)).filter_map(|(i, g)| review::lay(app, ctx, g, i + 1)).collect();
+    // Gliding out of another paragraph's way.
+    for s in &mut all {
+        if app.flight_from(s.root).is_none() {
+            s.slide(app.flight(s.root).1);
+        }
+    }
     // The one in hand goes on top.
     all.sort_by_key(|s| app.canvas.sheet.is_some_and(|i| s.nodes.contains(&i)));
     all
@@ -539,7 +551,6 @@ fn labels(app: &mut App, ui: &mut Ui, sheets: &[Sheet]) {
     let groups = app.groups();
     let th = app.theme.clone();
     let z = app.canvas.zoom;
-    let mut turn = None;
     for (i, g) in groups.iter().filter(|g| !g.loose || app.doc.is_clicked(g)).cloned().enumerate().collect::<Vec<_>>() {
         let n = i + 1;
         let Some(&root) = g.paths.first().and_then(|p| p.first()) else { continue };
@@ -562,20 +573,25 @@ fn labels(app: &mut App, ui: &mut Ui, sheets: &[Sheet]) {
         let gal = ui.painter().layout_no_wrap(text.clone(), fonts::italic(size), th.muted);
         let at = r.left_top() - vec2(-2.0, gal.size().y + 8.0 * z.min(1.0));
         let area = Rect::from_min_size(at, gal.size());
-        if !area.expand2(vec2(90.0, 10.0)).intersects(app.canvas.rect) {
+        if !area.expand2(vec2(140.0, 10.0)).intersects(app.canvas.rect) {
             continue;
         }
-        let resp = ui.interact(area.expand(4.0), ui.scope_id().with(("para", root)), Sense::drag());
+        let resp = ui.interact(area.expand(4.0), ui.scope_id().with(("para", root)), Sense::click_and_drag());
+        resp.context_menu(|ui| paragraph_menu(app, ui, root));
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, text.clone()));
         let resp = resp.on_hover_cursor(CursorIcon::Grab);
         let color = if resp.hovered() { th.text } else { th.muted };
         ui.painter().galley_with_override_text_color(at, gal, color);
         if resp.drag_started() {
             app.checkpoint();
+        }
+        if resp.drag_started() || resp.clicked() {
+            app.canvas.stop_editing(&mut app.doc);
+            app.review.selected = None;
             if sheet.is_some() {
                 app.canvas.pick_sheet(root);
             } else {
-                app.canvas.selected = g.nodes.clone();
+                app.canvas.selected = alive(&app.doc, &g.nodes);
             }
         }
         if resp.dragged() {
@@ -595,12 +611,207 @@ fn labels(app: &mut App, ui: &mut Ui, sheets: &[Sheet]) {
         ui.painter().rect(pill, size * 0.35, fill, Stroke::new(1.0, th.outline), StrokeKind::Middle);
         ui.painter().galley_with_override_text_color(pill.center() - gal.size() / 2.0, gal, ink);
         if b.on_hover_cursor(CursorIcon::PointingHand).clicked() {
-            turn = Some((root, sheet.is_none()));
+            app.canvas.para = Some((root, Para::Turn));
+        }
+
+        // Then its menu, and the cross that removes all of it.
+        if z <= 0.4 {
+            continue;
+        }
+        let mut x = pill.right() + size * 0.3;
+        for (i, name) in ["More for", "Remove"].into_iter().enumerate() {
+            let r = Rect::from_min_size(pos2(x, pill.top()), Vec2::splat(pill.height()));
+            x = r.right() + size * 0.1;
+            let b = ui.interact(r, ui.scope_id().with((name, root)), Sense::click());
+            b.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{name} paragraph {n}")));
+            let hot = b.hovered();
+            if hot {
+                let fill = if i == 0 { th.panel } else { th.red };
+                ui.painter().rect(r, size * 0.35, fill, Stroke::new(1.0, th.outline), StrokeKind::Middle);
+            }
+            let c = r.center();
+            if i == 0 {
+                for dx in [-0.27, 0.0, 0.27] {
+                    ui.painter().circle_filled(
+                        c + vec2(dx * size, 0.0),
+                        size * 0.085,
+                        if hot { th.text } else { th.muted },
+                    );
+                }
+                egui::Popup::menu(&b).show(|ui| paragraph_menu(app, ui, root));
+                b.on_hover_cursor(CursorIcon::PointingHand);
+            } else {
+                cross(ui.painter(), c, size * 0.24, if hot { on_red(&th) } else { th.muted });
+                let b = b.on_hover_cursor(CursorIcon::PointingHand).on_hover_text("Move the paragraph to the shelf");
+                if b.clicked() {
+                    app.canvas.para = Some((root, Para::Remove));
+                }
+            }
         }
     }
-    if let Some((root, on)) = turn {
-        app.turn(ui.ctx(), Some(root), on);
+}
+
+fn on_red(th: &crate::theme::Theme) -> Color32 {
+    if crate::theme::contrast(Color32::BLACK, th.red) > 5.0 { Color32::BLACK } else { Color32::WHITE }
+}
+
+fn cross(p: &egui::Painter, at: Pos2, x: f32, ink: Color32) {
+    let line = Stroke::new((x * 0.42).max(1.0), ink);
+    p.line_segment([at - vec2(x, x), at + vec2(x, x)], line);
+    p.line_segment([at - vec2(x, -x), at + vec2(x, -x)], line);
+}
+
+/// Things to do with a whole paragraph.
+#[derive(Clone, Copy)]
+pub enum Para {
+    Turn,
+    Copy,
+    Duplicate,
+    Join,
+    Color(u8),
+    TickAll,
+    Unmark,
+    Tidy,
+    Unlink,
+    Remove,
+}
+
+pub fn paragraph_menu(app: &mut App, ui: &mut Ui, root: Id) {
+    let groups = app.groups();
+    let shown: Vec<_> = groups.iter().filter(|g| !g.loose || app.doc.is_clicked(g)).collect();
+    let Some(i) = shown.iter().position(|g| g.nodes.contains(&root)) else { return ui.close() };
+    let g = shown[i];
+    let clicked = app.doc.is_clicked(g);
+    let mut pick = None;
+    ui.set_min_width(190.0);
+    let hue = app.doc.nodes[&root].color % HUES;
+    let one = g.nodes.iter().all(|n| app.doc.nodes[n].color % HUES == hue);
+    pick = swatches(ui, &app.theme, one.then_some(hue)).map(Para::Color).or(pick);
+    let marked = |id: &Id| app.doc.nodes[id].mark != Mark::None || !app.doc.nodes[id].highlights.is_empty();
+    let many = g.nodes.len() > 1;
+    let join = if i > 0 { format!("Join onto ¶ {i}") } else { String::new() };
+    for (on, text, what) in [
+        (true, if clicked { "Clack it apart" } else { "Click it together" }, Para::Turn),
+        (true, "Copy its text", Para::Copy),
+        (true, "Duplicate", Para::Duplicate),
+        (i > 0, join.as_str(), Para::Join),
+        (g.paths.iter().any(|p| app.doc.unticked.contains(p)), "Tick every version", Para::TickAll),
+        (g.nodes.iter().any(marked), "Clear all its marks", Para::Unmark),
+        (many && !clicked, "Tidy its cards", Para::Tidy),
+        (many, "Unlink its sentences", Para::Unlink),
+    ] {
+        if on && ui.button(text).clicked() {
+            pick = Some(what);
+        }
     }
+    ui.separator();
+    if ui.button("Move to the shelf").clicked() {
+        pick = Some(Para::Remove);
+    }
+    if let Some(what) = pick {
+        app.canvas.para = Some((root, what));
+        ui.close();
+    }
+}
+
+fn swatches(ui: &mut Ui, th: &crate::theme::Theme, now: Option<u8>) -> Option<u8> {
+    let mut pick = None;
+    ui.horizontal(|ui| {
+        for i in 0..HUES {
+            let (r, c) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::click());
+            c.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Colour {}", i + 1)));
+            let edge = if now == Some(i) { Stroke::new(2.0, th.accent) } else { Stroke::new(1.0, th.outline) };
+            ui.painter().rect(r.shrink(1.0), 4.0, th.card(i), edge, StrokeKind::Middle);
+            if c.clicked() {
+                pick = Some(i);
+            }
+        }
+    });
+    pick
+}
+
+fn whole(app: &mut App, ctx: &Context, root: Id, what: Para) {
+    app.canvas.stop_editing(&mut app.doc);
+    app.touch();
+    let groups = app.groups();
+    let shown: Vec<_> = groups.iter().filter(|g| !g.loose || app.doc.is_clicked(g)).cloned().collect();
+    let Some(i) = shown.iter().position(|g| g.nodes.contains(&root)) else { return };
+    let g = &shown[i];
+    let heights = app.canvas.heights.clone();
+    let height = |id: Id| heights.get(&id).copied().unwrap_or(80.0);
+    match what {
+        Para::Turn => {
+            let on = !app.doc.is_clicked(g);
+            app.turn(ctx, Some(root), on);
+        }
+        Para::Copy => {
+            ctx.copy_text(app.doc.text_of(g));
+            app.say(ctx, format!("Copied ¶ {}", i + 1), false);
+        }
+        Para::Duplicate => {
+            let wide = bodies(app, ctx).iter().find(|b| b.nodes == g.nodes).map_or(CARD_W, |b| b.all().width());
+            let mut new = BTreeSet::new();
+            app.rearrange(ctx, |doc| {
+                new = doc.duplicate(g, wide + GAP_X * 1.6);
+                new.clone()
+            });
+            if let Some(&id) = new.first() {
+                if app.doc.clicked.contains(&id) {
+                    app.canvas.pick_sheet(id);
+                } else {
+                    app.canvas.sheet = None;
+                    app.canvas.selected = new;
+                }
+                bring_paragraph(app, ctx, id);
+            }
+        }
+        Para::Join => {
+            let Some(first) = i.checked_sub(1).map(|i| &shown[i]) else { return };
+            app.rearrange(ctx, |doc| {
+                doc.join(first, g, &height);
+                first.nodes.union(&g.nodes).copied().collect()
+            });
+            bring_paragraph(app, ctx, root);
+            app.play(Sound::Tick);
+        }
+        Para::Color(c) => {
+            app.checkpoint();
+            for id in &g.nodes {
+                app.doc.nodes.get_mut(id).unwrap().color = c;
+            }
+        }
+        Para::TickAll => {
+            app.checkpoint();
+            app.doc.unticked.retain(|p| !g.paths.contains(p));
+        }
+        Para::Unmark => {
+            app.checkpoint();
+            for id in &g.nodes {
+                let n = app.doc.nodes.get_mut(id).unwrap();
+                n.mark = Mark::None;
+                n.highlights.clear();
+            }
+        }
+        Para::Tidy => app.rearrange(ctx, |doc| {
+            doc.tidy_group(g, &height);
+            g.nodes.clone()
+        }),
+        Para::Unlink => {
+            app.rearrange(ctx, |doc| {
+                doc.unlink_all(g);
+                g.nodes.clone()
+            });
+            app.say(ctx, format!("Unlinked {} sentences", g.nodes.len()), true);
+        }
+        Para::Remove => {
+            app.checkpoint();
+            app.doc.remove_group(g);
+            app.canvas.forget_missing(&app.doc);
+            app.review.selected = None;
+            app.say(ctx, format!("Moved ¶ {} to the shelf", i + 1), true);
+        }
+    }
+    app.touch();
 }
 
 pub fn shift(app: &mut App, ids: &BTreeSet<Id>, by: Vec2) {
@@ -669,18 +880,10 @@ fn cards(app: &mut App, ui: &mut Ui, sheets: &[Sheet]) {
         }
         resp.context_menu(|ui| {
             ui.set_min_width(170.0);
-            ui.horizontal(|ui| {
-                for i in 0..HUES {
-                    let (r, c) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::click());
-                    let edge =
-                        if node.color % HUES == i { Stroke::new(2.0, th.accent) } else { Stroke::new(1.0, th.outline) };
-                    ui.painter().rect(r.shrink(1.0), 4.0, th.card(i), edge, StrokeKind::Middle);
-                    if c.clicked() {
-                        act = Some(Act::Color(id, i));
-                        ui.close();
-                    }
-                }
-            });
+            if let Some(i) = swatches(ui, &th, Some(node.color % HUES)) {
+                act = Some(Act::Color(id, i));
+                ui.close();
+            }
             let mut item = |ui: &mut Ui, on: bool, text: &str, a: Act| {
                 if on && ui.button(text).clicked() {
                     act = Some(a);
@@ -742,13 +945,11 @@ fn cards(app: &mut App, ui: &mut Ui, sheets: &[Sheet]) {
             c.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Remove: {}", node.text)));
             let ink = if c.hovered() {
                 p.circle(at, 9.0 * z, th.red, Stroke::new(1.0, th.outline));
-                if crate::theme::contrast(Color32::BLACK, th.red) > 5.0 { Color32::BLACK } else { Color32::WHITE }
+                on_red(&th)
             } else {
                 alpha(th.text, if pointer.is_some_and(|q| r.contains(q)) { 0.8 } else { 0.4 })
             };
-            let (x, line) = (3.4 * z, Stroke::new(1.4 * z.max(0.7), ink));
-            p.line_segment([at - vec2(x, x), at + vec2(x, x)], line);
-            p.line_segment([at - vec2(x, -x), at + vec2(x, -x)], line);
+            cross(&p, at, 3.4 * z, ink);
             if c.on_hover_cursor(CursorIcon::PointingHand).on_hover_text("Move to the shelf").clicked() {
                 act = Some(Act::Delete(id));
             }

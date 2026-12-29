@@ -317,6 +317,28 @@ impl App {
         self.play(if on { Sound::Click } else { Sound::Clack });
     }
 
+    /// Changes the layout as one undoable step: whatever ends up in the way of
+    /// the sentences `change` returns moves over, and everything glides there.
+    pub fn rearrange(&mut self, ctx: &Context, change: impl FnOnce(&mut Doc) -> BTreeSet<Id>) {
+        self.checkpoint();
+        let bodies = canvas::bodies(self, ctx);
+        let before: HashMap<Id, [f32; 2]> = self.doc.nodes.iter().map(|(id, n)| (*id, n.pos)).collect();
+        let changed = change(&mut self.doc);
+        self.review = Default::default();
+        self.canvas.forget_missing(&self.doc);
+        self.touch();
+        canvas::make_room(self, ctx, &changed, &bodies);
+        self.flights.clear();
+        self.now = ctx.input(|i| i.time);
+        if self.settings.motion {
+            for (id, n) in &self.doc.nodes {
+                if let Some(&from) = before.get(id).filter(|p| **p != n.pos) {
+                    self.flights.insert(*id, Flight { start: self.now, from, turn: false });
+                }
+            }
+        }
+    }
+
     fn turn_all(&mut self, ctx: &Context) {
         let on = !self.all_clicked();
         self.turn(ctx, None, on);
@@ -821,6 +843,9 @@ impl App {
                 return;
             }
             let mut back = None;
+            let mut whole = None;
+            let linked: HashMap<Id, usize> =
+                self.doc.shelf_groups().iter().flat_map(|g| g.iter().map(|id| (*id, g.len()))).collect();
             egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
                 for (i, s) in self.doc.shelf.iter().enumerate().rev() {
                     egui::Frame::new()
@@ -831,9 +856,15 @@ impl App {
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             ui.label(egui::RichText::new(&s.node.text).font(fonts::text(14.0)));
-                            if ui.button("Put back").clicked() {
-                                back = Some(i);
-                            }
+                            ui.horizontal(|ui| {
+                                if ui.button("Put back").clicked() {
+                                    back = Some(i);
+                                }
+                                let with = linked[&s.id];
+                                if with > 1 && ui.button(format!("Put all {with} linked back")).clicked() {
+                                    whole = Some(s.id);
+                                }
+                            });
                         });
                 }
             });
@@ -849,6 +880,13 @@ impl App {
                     self.say(ctx, "Shelf emptied", true);
                 }
             });
+            if let Some(id) = whole {
+                self.checkpoint();
+                self.doc.unshelve_with(id);
+                if !self.doc.clicked.contains(&id) {
+                    self.canvas.select(id);
+                }
+            }
             if let Some(i) = back {
                 self.checkpoint();
                 if let Some(id) = self.doc.unshelve(i) {
@@ -877,7 +915,8 @@ impl App {
                 ("Link", "Drag the dot under a card".into()),
                 ("Unlink", "Click the middle of a line".into()),
                 ("Move a whole paragraph", "Drag its ¶ label".into()),
-                ("Remove a sentence", "Click its ×, or Delete".into()),
+                ("Remove a sentence or paragraph", "Click its ×, or Delete".into()),
+                ("More for a card or paragraph", "Right-click, or its … button".into()),
                 ("Select several", "Shift+drag, Shift+click".into()),
                 ("Next thing to fix", c(Key::J)),
                 ("Tidy, show all", format!("{}, {}", c(Key::L), c(Key::Num9))),

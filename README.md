@@ -13,6 +13,8 @@ Every paragraph also has its own Click or Clack button beside its ¶ number, so 
 
 The × in a card's corner removes it and joins up what's on either side. Removed sentences go to the **Shelf**, and so do versions you don't keep. You can put any of them back.
 
+A paragraph has a × of its own, which moves all of it to the Shelf. The … beside it, or a right-click, opens a menu to copy its text, duplicate it, join it onto the paragraph before, recolour it, tidy its cards, clear its marks or unlink its sentences.
+
 Paragraphs read left to right across the canvas, then top to bottom. The ¶ numbers show the order. A card with no links stays out of the text unless you right-click it and choose "Use as its own paragraph". Copied and exported text leaves out sentences marked cut. All the shortcuts are under **Keys**.
 
 ## Install
