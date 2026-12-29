@@ -30,6 +30,12 @@ pub struct State {
     /// The current card has not been changed since it was opened.
     untouched: bool,
     linking: Option<Id>,
+    /// Empty cards linked by hand. They wait for their words.
+    placed: BTreeSet<Id>,
+    /// Close the open card once this frame is drawn.
+    leave: bool,
+    /// An empty card went away, so anything worked out from the document is old.
+    pub dropped: bool,
     /// Where the selection box began, and what was selected before it.
     marquee: Option<(Pos2, BTreeSet<Id>)>,
     panning: bool,
@@ -58,6 +64,9 @@ impl Default for State {
             focus: None,
             untouched: true,
             linking: None,
+            placed: BTreeSet::new(),
+            leave: false,
+            dropped: false,
             marquee: None,
             panning: false,
             glide: None,
@@ -103,6 +112,7 @@ impl State {
     }
 
     pub fn pick_sheet(&mut self, id: Id) {
+        self.leave = self.editing.is_some();
         self.selected.clear();
         self.sheet = Some(id);
     }
@@ -145,14 +155,24 @@ impl State {
         }
     }
 
-    /// Leaves the open card. A card with nothing in it goes away.
+    /// Leaves the open card. With nothing in it, it goes away, unless it was
+    /// linked by hand. Never call this while cards are being drawn: set `leave`.
     pub fn stop_editing(&mut self, doc: &mut Doc) {
+        self.leave = false;
         if let Some(id) = self.editing.take()
             && doc.nodes.get(&id).is_some_and(|n| n.text.trim().is_empty())
+            && !self.placed.contains(&id)
         {
             doc.remove(id, false);
             self.selected.remove(&id);
+            self.dropped = true;
         }
+    }
+
+    /// Leaves an empty card that is not wanted, linked or not.
+    fn discard(&mut self, doc: &mut Doc, id: Id) {
+        self.placed.remove(&id);
+        self.stop_editing(doc);
     }
 
     pub fn forget_missing(&mut self, doc: &Doc) {
@@ -217,6 +237,10 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     }
     if let Some((root, what)) = app.canvas.para.take() {
         whole(app, ui.ctx(), root, what);
+    }
+    if app.canvas.leave {
+        app.canvas.stop_editing(&mut app.doc);
+        ui.ctx().request_repaint();
     }
 
     if app.doc.nodes.is_empty() {
@@ -638,13 +662,7 @@ fn labels(app: &mut App, ui: &mut Ui, sheets: &[Sheet]) {
             app.checkpoint();
         }
         if resp.drag_started_by(PointerButton::Primary) || resp.clicked() {
-            app.canvas.stop_editing(&mut app.doc);
-            app.review.selected = None;
-            if sheet.is_some() {
-                app.canvas.pick_sheet(root);
-            } else {
-                app.canvas.selected = alive(&app.doc, &g.nodes);
-            }
+            app.canvas.para = Some((root, Para::Pick));
         }
         if resp.dragged_by(PointerButton::Primary) {
             shift(app, &g.nodes, resp.drag_delta());
@@ -716,6 +734,7 @@ fn cross(p: &egui::Painter, at: Pos2, x: f32, ink: Color32) {
 /// Things to do with a whole paragraph.
 #[derive(Clone, Copy, Debug)]
 pub enum Para {
+    Pick,
     Turn,
     Copy,
     Duplicate,
@@ -793,6 +812,15 @@ fn whole(app: &mut App, ctx: &Context, root: Id, what: Para) {
     let heights = app.canvas.heights.clone();
     let height = |id: Id| heights.get(&id).copied().unwrap_or(80.0);
     match what {
+        Para::Pick => {
+            app.review.selected = None;
+            if app.doc.is_clicked(g) {
+                app.canvas.pick_sheet(root);
+            } else {
+                app.canvas.sheet = None;
+                app.canvas.selected = g.nodes.clone();
+            }
+        }
         Para::Turn => {
             let on = !app.doc.is_clicked(g);
             app.turn(ctx, Some(root), on);
@@ -1028,7 +1056,6 @@ fn cards(app: &mut App, ui: &mut Ui, sheets: &[Sheet]) {
                 );
             }
             if c.drag_started_by(PointerButton::Primary) {
-                app.canvas.stop_editing(&mut app.doc);
                 app.canvas.linking = Some(id);
             }
             if let Some(q) = c.interact_pointer_pos().or(pointer) {
@@ -1064,15 +1091,26 @@ fn perform(app: &mut App, ui: &Ui, act: Act, target: Option<Id>) {
         Act::Link(from, at) => {
             app.canvas.linking = None;
             app.checkpoint();
+            let empty = |app: &App, id: Id| app.doc.nodes.get(&id).is_some_and(|n| n.text.trim().is_empty());
+            if empty(app, from) {
+                app.canvas.placed.insert(from);
+            }
             if let Some(to) = target {
                 if app.doc.link(from, to) {
                     app.play(Sound::Tick);
                 } else if app.doc.reaches(to, from) {
                     app.say(ui.ctx(), "That would go round in a circle", false);
                 }
-            } else {
+                if empty(app, to) {
+                    app.canvas.placed.insert(to);
+                }
+                // Go on writing in the empty one, if either is.
+                match [to, from].into_iter().find(|id| empty(app, *id)) {
+                    Some(id) => app.canvas.edit(&mut app.doc, id, None),
+                    None => app.canvas.stop_editing(&mut app.doc),
+                }
+            } else if let Some(color) = app.doc.nodes.get(&from).map(|n| n.color) {
                 let w = app.canvas.to_world(at);
-                let color = app.doc.nodes[&from].color;
                 let id = app.doc.add("", [w[0] - CARD_W / 2.0, w[1]], color);
                 app.doc.link(from, id);
                 app.canvas.edit(&mut app.doc, id, None);
@@ -1119,8 +1157,9 @@ fn perform(app: &mut App, ui: &Ui, act: Act, target: Option<Id>) {
             // A blank card is already gone, with nothing to bring back.
             if app.doc.nodes.contains_key(&id) {
                 app.checkpoint();
+                let empty = app.doc.nodes[&id].text.trim().is_empty();
                 app.doc.remove(id, true);
-                app.say(ui.ctx(), "Moved to the shelf", true);
+                app.say(ui.ctx(), if empty { "Removed" } else { "Moved to the shelf" }, true);
             }
         }
         Act::Refuse => {
@@ -1227,7 +1266,7 @@ fn editing_keys(app: &mut App, ui: &Ui) {
         app.touch();
     } else if text.is_empty() && hit(Modifiers::NONE, Key::Backspace) {
         let parent = app.doc.parents(id).first().copied();
-        app.canvas.stop_editing(&mut app.doc);
+        app.canvas.discard(&mut app.doc, id);
         if let Some(p) = parent {
             app.canvas.edit(&mut app.doc, p, None);
         }
@@ -1262,7 +1301,7 @@ fn new_paragraph(app: &mut App, ctx: &Context, id: Id) {
         return;
     }
     let top = group.iter().map(|i| app.doc.nodes[i].pos[1]).fold(f32::INFINITY, f32::min);
-    app.canvas.stop_editing(&mut app.doc);
+    app.canvas.discard(&mut app.doc, id);
     app.touch();
     let x = beside(app, ctx)[0];
     let new = app.doc.add("", [x, top], (old.color + 1) % HUES);

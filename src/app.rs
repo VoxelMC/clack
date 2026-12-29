@@ -203,6 +203,9 @@ impl App {
     }
 
     pub fn groups(&mut self) -> Rc<Vec<Group>> {
+        if std::mem::take(&mut self.canvas.dropped) {
+            self.touch();
+        }
         if self.groups.0 != self.rev {
             self.groups = (self.rev, Rc::new(self.doc.groups()));
         }

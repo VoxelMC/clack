@@ -442,6 +442,95 @@ fn find_goes_through_cards_and_paragraphs() {
     assert_eq!(h.state().doc, before);
 }
 
+/// One written card, and an empty one just added beside it: (written, empty).
+fn with_an_empty_card() -> (Harness<'static, App>, u64, u64) {
+    let mut d = Doc::new("Empty");
+    let one = d.add("One.", [0.0, 0.0], 0);
+    let (mut h, _) = with(d);
+    settle(&mut h);
+    let at = h.state().canvas.card_rect(&h.state().doc, one).center() + vec2(-330.0, 180.0);
+    click(&mut h, at);
+    click(&mut h, at);
+    let empty = *h.state().doc.nodes.keys().last().unwrap();
+    assert_ne!(one, empty);
+    (h, one, empty)
+}
+
+#[test]
+fn an_edge_from_an_empty_card() {
+    let (mut h, one, empty) = with_an_empty_card();
+    let card = |h: &Harness<'_, App>, id| h.state().canvas.card_rect(&h.state().doc, id);
+    let (a, b) = (card(&h, empty).center_bottom(), card(&h, one).center());
+    drag(&mut h, a, b);
+    settle(&mut h);
+    assert_eq!(h.state().doc.links, vec![(empty, one)]);
+    // It is still open, so the words can come now.
+    typed(&mut h, "Zero.");
+    assert_eq!(h.state().doc.export(), "Zero. One.");
+}
+
+#[test]
+fn an_edge_to_an_empty_card() {
+    let (mut h, one, empty) = with_an_empty_card();
+    let card = |h: &Harness<'_, App>, id| h.state().canvas.card_rect(&h.state().doc, id);
+    let (a, b) = (card(&h, one).center_bottom(), card(&h, empty).center());
+    drag(&mut h, a, b);
+    settle(&mut h);
+    assert_eq!(h.state().doc.links, vec![(one, empty)]);
+    typed(&mut h, "Two.");
+    assert_eq!(h.state().doc.export(), "One. Two.");
+}
+
+#[test]
+fn an_edge_from_an_empty_card_to_nowhere() {
+    let (mut h, _, empty) = with_an_empty_card();
+    let a = h.state().canvas.card_rect(&h.state().doc, empty).center_bottom();
+    drag(&mut h, a, a + vec2(60.0, 90.0));
+    typed(&mut h, "Later.");
+    // Linked by hand, so it stays although it has no words yet.
+    assert_eq!((h.state().doc.nodes.len(), h.state().doc.links.len()), (3, 1));
+    click(&mut h, pos2(1100.0, 650.0));
+    settle(&mut h);
+    shot(&mut h, "empty-linked");
+    assert!(h.state().doc.nodes.contains_key(&empty));
+    // It can still be removed on purpose.
+    let at = h.state().canvas.card_rect(&h.state().doc, empty).center();
+    click(&mut h, at);
+    key(&mut h, Modifiers::NONE, Key::Backspace);
+    settle(&mut h);
+    assert!(!h.state().doc.nodes.contains_key(&empty));
+}
+
+#[test]
+fn leaving_an_empty_card_any_way_is_safe() {
+    for way in 0..9 {
+        let (mut h, _) = with(fan());
+        settle(&mut h);
+        // An empty card at the end of the first paragraph.
+        let end = h.state().canvas.card_rect(&h.state().doc, 3).center();
+        click(&mut h, end);
+        key(&mut h, Modifiers::COMMAND, Key::ArrowDown);
+        key(&mut h, Modifiers::NONE, Key::Enter);
+        assert_eq!(h.state().doc.nodes.len(), 8);
+        match way {
+            0 => h.get_by_label("¶ 2 · 13 words").click(),
+            1 => h.get_by_label("Click paragraph 2").click(),
+            2 => h.get_by_label("Remove paragraph 1").click(),
+            3 => h.get_by_label("More for paragraph 2").click(),
+            4 => h.get_by_label("Remove: The city was never quiet.").click(),
+            5 => key(&mut h, Modifiers::SHIFT, Key::Tab),
+            6 => key(&mut h, Modifiers::COMMAND, Key::F),
+            7 => key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::Enter),
+            _ => key(&mut h, Modifiers::COMMAND, Key::Enter),
+        }
+        settle(&mut h);
+        key(&mut h, Modifiers::COMMAND, Key::Enter);
+        settle(&mut h);
+        key(&mut h, Modifiers::COMMAND, Key::Enter);
+        settle(&mut h);
+    }
+}
+
 #[test]
 fn the_cross_removes_a_card() {
     let (mut h, _) = with(fan());
@@ -569,5 +658,76 @@ fn frame_time() {
         println!("{stage}: {:.2} ms a frame, 500 sentences", start.elapsed().as_secs_f64() * 5.0);
         key(&mut h, Modifiers::COMMAND, Key::Enter);
         settle(&mut h);
+    }
+}
+
+/// Uses the app at random. `CLACK_MONKEY=first..last` picks the seeds.
+#[test]
+fn nothing_random_crashes_it() {
+    let seeds = std::env::var("CLACK_MONKEY").unwrap_or_else(|_| "1..5".into());
+    let (a, z) = seeds.split_once("..").unwrap();
+    for seed in a.parse::<u64>().unwrap()..z.parse::<u64>().unwrap() {
+        let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut roll = move |n: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 11) % n
+        };
+        let (mut h, _) = with(fan());
+        h.run_steps(5);
+        for step in 0..250 {
+            // Mostly on cards and their buttons. Never the title menu, which
+            // opens real file windows.
+            let ids: Vec<u64> = h.state().doc.nodes.keys().copied().collect();
+            let mut spot = || {
+                let any = pos2(20.0 + roll(1200) as f32, 60.0 + roll(735) as f32);
+                if ids.is_empty() || roll(3) == 0 {
+                    return any;
+                }
+                let r = h.state().canvas.card_rect(&h.state().doc, ids[roll(ids.len() as u64) as usize]);
+                let p = match roll(6) {
+                    0 | 1 => r.center_bottom(),
+                    2 => r.right_top() + vec2(-10.0, 10.0),
+                    3 => r.left_top() + vec2(20.0 + roll(260) as f32, -14.0),
+                    _ => r.center(),
+                };
+                if p.x > 10.0 && p.x < 1230.0 && p.y > 60.0 && p.y < 795.0 { p } else { any }
+            };
+            let (p, q) = (spot(), spot());
+            let what = roll(14);
+            let trace = format!("seed {seed}, step {step}, action {what}, {p:?} to {q:?}");
+            let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match what {
+                0 | 1 => click(&mut h, p),
+                2 => {
+                    click(&mut h, p);
+                    click(&mut h, p);
+                }
+                3..=5 => drag(&mut h, p, q),
+                6 => {
+                    for pressed in [true, false] {
+                        let (button, modifiers) = (PointerButton::Secondary, Modifiers::NONE);
+                        h.event(Event::PointerMoved(p));
+                        h.event(Event::PointerButton { pos: p, button, pressed, modifiers });
+                        h.step();
+                    }
+                }
+                7 | 8 => typed(&mut h, ["Hm. ", "é", "the ", "Two. Three."][roll(4) as usize]),
+                9 => h.event(Event::Paste("A b. C d.\n\nE f.".into())),
+                10 | 11 => {
+                    let k =
+                        [Key::Enter, Key::Backspace, Key::Delete, Key::Tab, Key::Escape, Key::ArrowRight, Key::Num2];
+                    let m = if roll(3) == 0 { Modifiers::SHIFT } else { Modifiers::NONE };
+                    key(&mut h, m, k[roll(7) as usize]);
+                }
+                _ => {
+                    let k = [Key::Enter, Key::Z, Key::Y, Key::L, Key::J, Key::F, Key::A, Key::Num9, Key::G];
+                    let m = if roll(3) == 0 { Modifiers::SHIFT } else { Modifiers::NONE };
+                    key(&mut h, Modifiers::COMMAND | m, k[roll(9) as usize]);
+                }
+            }));
+            assert!(done.is_ok(), "{trace}");
+            h.run_steps(roll(4) as usize);
+        }
     }
 }
