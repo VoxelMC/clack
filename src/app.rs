@@ -539,9 +539,11 @@ impl App {
         }
     }
 
-    pub fn paint_card(&self, p: &egui::Painter, rect: Rect, fill: Color32, zoom: f32, selected: bool) {
+    /// `barred` cards have their paragraph's bar on top.
+    pub fn paint_card(&self, p: &egui::Painter, rect: Rect, fill: Color32, zoom: f32, selected: bool, barred: bool) {
         let t = &self.theme;
         let r = (7.0 * zoom).clamp(2.0, 12.0);
+        let r = if barred { theme::under_bar(r) } else { r.into() };
         let shade = alpha(Color32::BLACK, if t.dark { 0.30 } else { 0.13 });
         let shadow = rect.translate(vec2(1.5, 3.0) * zoom);
         p.add(egui::epaint::RectShape::filled(shadow, r, shade).with_blur_width(5.0 * zoom));
@@ -1148,7 +1150,8 @@ impl App {
                 ("Move along the chain", "Tab, Shift+Tab".into()),
                 ("Link", "Drag the dot under a card".into()),
                 ("Unlink", "Click the middle of a line".into()),
-                ("Move a whole paragraph", "Drag its ¶ label".into()),
+                ("Move a whole paragraph", "Drag the bar on top".into()),
+                ("Copy a card, sentence or paragraph", c(Key::C)),
                 ("Remove a sentence or paragraph", "Click its ×, or Delete".into()),
                 ("More for a card or paragraph", "Right-click, or its … button".into()),
                 ("Select several", "Drag, or Shift+click".into()),

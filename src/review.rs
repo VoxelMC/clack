@@ -21,9 +21,18 @@ const PAD: f32 = 24.0;
 pub struct State {
     /// The chosen sentence, as (version, position in it).
     pub selected: Option<(Path, usize)>,
+    /// The same sentence by its id, as last drawn.
+    chosen: Option<Id>,
     follow: bool,
     /// A highlight being drawn: version, first and latest character.
     drag: Option<(Path, usize, usize)>,
+}
+
+impl State {
+    /// The chosen sentence.
+    pub fn sentence(&self) -> Option<Id> {
+        self.selected.as_ref().and(self.chosen)
+    }
 }
 
 /// A sentence inside a laid-out paragraph.
@@ -157,7 +166,7 @@ fn sheet(app: &mut App, ui: &mut Ui, s: &Sheet, rects: &mut HashMap<Id, Rect>) {
         ui.set_cursor_icon(CursorIcon::Grabbing);
     }
     resp.context_menu(|ui| crate::canvas::paragraph_menu(app, ui, s.root));
-    let r = (9.0 * z).clamp(3.0, 14.0);
+    let r = crate::theme::under_bar((9.0 * z).clamp(3.0, 14.0));
     let p = ui.painter().clone();
     let shade = alpha(Color32::BLACK, if th.dark { 0.3 } else { 0.13 });
     p.add(egui::epaint::RectShape::filled(s.rect.translate(vec2(2.0, 4.0) * z), r, shade).with_blur_width(9.0 * z));
@@ -422,9 +431,11 @@ fn chosen<'a>(app: &App, sheets: &'a [Sheet]) -> Option<(&'a Block, usize)> {
 fn mark_bar(app: &mut App, ui: &Ui, sheets: &[Sheet]) {
     let Some((block, s)) = chosen(app, sheets) else {
         app.review.selected = None;
+        app.review.chosen = None;
         return;
     };
     let seg = &block.segs[s];
+    app.review.chosen = Some(seg.id);
     let r = seg_rect(block, seg);
     if std::mem::take(&mut app.review.follow) {
         app.canvas.bring(r.expand(30.0));

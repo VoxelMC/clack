@@ -295,7 +295,18 @@ pub fn grain_texture(ctx: &Context) -> TextureHandle {
 }
 
 /// Lays grain over a shape that has already been painted.
-pub fn paint_grain(p: &egui::Painter, tex: &TextureHandle, rect: egui::Rect, radius: f32, strength: f32) {
+/// The corners of something with a bar on top of it: square where they meet.
+pub fn under_bar(radius: f32) -> egui::CornerRadius {
+    egui::CornerRadius { nw: Default::default(), ne: Default::default(), ..radius.into() }
+}
+
+pub fn paint_grain(
+    p: &egui::Painter,
+    tex: &TextureHandle,
+    rect: egui::Rect,
+    radius: impl Into<egui::CornerRadius>,
+    strength: f32,
+) {
     if strength <= 0.0 {
         return;
     }

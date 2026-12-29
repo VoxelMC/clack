@@ -532,6 +532,48 @@ fn leaving_an_empty_card_any_way_is_safe() {
 }
 
 #[test]
+fn copy_takes_whatever_is_in_hand() {
+    let (mut h, _) = with(fan());
+    settle(&mut h);
+    let copied = |h: &mut Harness<'_, App>| {
+        h.event(Event::Copy);
+        h.step();
+        let out = h.output().platform_output.commands.iter().find_map(|c| match c {
+            egui::OutputCommand::CopyText(t) => Some(t.clone()),
+            _ => None,
+        });
+        h.run_steps(2);
+        out.unwrap_or_default()
+    };
+    // An open card, with nothing in it selected, then with some of it.
+    let card = h.state().canvas.card_rect(&h.state().doc, 1).center();
+    click(&mut h, card);
+    assert_eq!(copied(&mut h), "The city was never quiet.");
+    key(&mut h, Modifiers::COMMAND, Key::ArrowUp);
+    for _ in 0..8 {
+        key(&mut h, Modifiers::SHIFT, Key::ArrowRight);
+    }
+    assert_eq!(copied(&mut h), "The city");
+    // A whole paragraph by its bar, as cards and then clicked.
+    let line = "I moved there in the spring. I told everyone it was for work.";
+    h.get_by_label("¶ 2 · 13 words").click();
+    settle(&mut h);
+    assert_eq!(copied(&mut h), line);
+    h.get_by_label("Click paragraph 2").click();
+    settle(&mut h);
+    assert_eq!(copied(&mut h), line);
+    // One sentence of it.
+    let at = h.state().sentence_rects[&7].center();
+    click(&mut h, at);
+    assert_eq!(copied(&mut h), "I told everyone it was for work.");
+    // The search box keeps its own copying.
+    key(&mut h, Modifiers::COMMAND, Key::F);
+    typed(&mut h, "city");
+    key(&mut h, Modifiers::COMMAND, Key::A);
+    assert_eq!(copied(&mut h), "city");
+}
+
+#[test]
 fn the_cross_removes_a_card() {
     let (mut h, _) = with(fan());
     settle(&mut h);

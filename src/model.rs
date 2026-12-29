@@ -609,7 +609,7 @@ impl Doc {
     }
 
     /// Every sentence once, in the order it reads.
-    fn reading_order(&self) -> Vec<Id> {
+    pub fn reading_order(&self) -> Vec<Id> {
         let mut seen = HashSet::new();
         let mut out = Vec::new();
         for g in self.groups() {

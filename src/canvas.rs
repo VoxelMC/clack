@@ -5,7 +5,7 @@ use crate::audio::Sound;
 use crate::fonts;
 use crate::model::{CARD_W, Doc, GAP_X, Id, Mark, split_sentences};
 use crate::review::{self, Sheet};
-use crate::theme::{CARD_HUES, alpha};
+use crate::theme::{CARD_HUES, alpha, mix, paint_grain};
 use egui::text::{CCursor, CCursorRange};
 use egui::{
     Align2, Color32, Context, CursorIcon, Event, Key, Modifiers, PointerButton, Pos2, Rect, Sense, Shape, Stroke,
@@ -202,6 +202,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     glide(app, ui);
     dots(app, ui);
 
+    copy_key(app, ui);
     if app.canvas.editing.is_some() {
         editing_keys(app, ui);
     } else if !ui.ctx().egui_wants_keyboard_input() {
@@ -227,9 +228,9 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     measure(app, ui);
     let sheets = sheets(app, ui.ctx());
     links(app, ui);
+    bars(app, ui, &sheets);
     review::show(app, ui, &sheets);
     cards(app, ui, &sheets);
-    labels(app, ui, &sheets);
     flying(app, ui);
     marquee(app, ui, &bg);
     if app.canvas.panning && ui.input(|i| i.pointer.is_decidedly_dragging()) {
@@ -326,7 +327,8 @@ fn sheets(app: &mut App, ctx: &Context) -> Vec<Sheet> {
     all
 }
 
-const LABEL_H: f32 = 30.0;
+/// How tall the bar on top of a paragraph is.
+const BAR_H: f32 = 29.0;
 
 /// What a paragraph covers on the canvas, in canvas units.
 pub struct Body {
@@ -363,7 +365,7 @@ pub fn bodies(app: &mut App, ctx: &Context) -> Vec<Body> {
         if let Some(top) = rects.iter_mut().min_by(|a, b| a.top().total_cmp(&b.top()))
             && !g.loose
         {
-            top.min.y -= LABEL_H;
+            top.min.y -= BAR_H;
         }
         Body { nodes: g.nodes.clone(), rects }
     };
@@ -545,7 +547,7 @@ fn flying(app: &App, ui: &Ui) {
         p.set_opacity(1.0 - t * t);
         let at = app.canvas.to_screen(from);
         let r = Rect::from_min_size(at + (to.min - at) * spring(t), vec2(CARD_W, app.canvas.height(*id)) * z);
-        app.paint_card(&p, r, app.theme.card(n.color), z, false);
+        app.paint_card(&p, r, app.theme.card(n.color), z, false, false);
         p.galley(r.min + Vec2::splat(PAD * z), galley(app, ui, *id), app.theme.text);
     }
 }
@@ -621,9 +623,10 @@ fn links(app: &mut App, ui: &mut Ui) {
     }
 }
 
-/// "¶ 2 · 3 versions · 40 words" above each paragraph, with its own button to
-/// click or clack. Dragging the words moves the lot.
-fn labels(app: &mut App, ui: &mut Ui, sheets: &[Sheet]) {
+/// The bar on top of each paragraph: its number, versions and words, then
+/// buttons to click or clack it, open its menu, or remove it. Drag it to move
+/// the lot.
+fn bars(app: &mut App, ui: &mut Ui, sheets: &[Sheet]) {
     let groups = app.groups();
     let th = app.theme.clone();
     let z = app.canvas.zoom;
@@ -635,29 +638,26 @@ fn labels(app: &mut App, ui: &mut Ui, sheets: &[Sheet]) {
         }
         let sheet = sheets.iter().find(|s| s.root == root);
         let r = sheet.map_or_else(|| drawn_rect(app, root), |s| s.rect);
-        let mut text = match g.paths.len() {
-            1 => format!("¶ {n}"),
-            _ if g.truncated => format!("¶ {n} · more than {} versions", g.paths.len()),
-            v => format!("¶ {n} · {v} versions"),
-        };
-        match app.doc.words_in(&g) {
-            (1, 1) => text += " · 1 word",
-            (a, b) if a == b => text += &format!(" · {a} words"),
-            (a, b) => text += &format!(" · {a}–{b} words"),
-        }
-        let size = (14.0 * z).clamp(10.0, 18.0);
-        let gal = ui.painter().layout_no_wrap(text.clone(), fonts::italic(size), th.muted);
-        let at = r.left_top() - vec2(-2.0, gal.size().y + 8.0 * z.min(1.0));
-        let area = Rect::from_min_size(at, gal.size());
-        if !area.expand2(vec2(140.0, 10.0)).intersects(app.canvas.rect) {
+        let bar = Rect::from_min_max(r.left_top() - vec2(0.0, BAR_H * z), r.right_top());
+        if !bar.expand(10.0).intersects(app.canvas.rect) {
             continue;
         }
-        let resp = ui.interact(area.expand(4.0), ui.scope_id().with(("para", root)), Sense::click_and_drag());
+        let versions = match g.paths.len() {
+            1 => String::new(),
+            _ if g.truncated => format!(" · {}+ versions", g.paths.len()),
+            v => format!(" · {v} versions"),
+        };
+        let words = match app.doc.words_in(&g) {
+            (1, 1) => " · 1 word".into(),
+            (a, b) if a == b => format!(" · {a} words"),
+            (a, b) => format!(" · {a}–{b} words"),
+        };
+        let full = format!("¶ {n}{versions}{words}");
+
+        let resp = ui.interact(bar, ui.scope_id().with(("para", root)), Sense::click_and_drag());
         resp.context_menu(|ui| paragraph_menu(app, ui, root));
-        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, text.clone()));
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, full.clone()));
         let resp = resp.on_hover_cursor(CursorIcon::Grab);
-        let color = if resp.hovered() { th.text } else { th.muted };
-        ui.painter().galley_with_override_text_color(at, gal, color);
         if resp.drag_started_by(PointerButton::Primary) {
             app.checkpoint();
         }
@@ -668,54 +668,71 @@ fn labels(app: &mut App, ui: &mut Ui, sheets: &[Sheet]) {
             shift(app, &g.nodes, resp.drag_delta());
         }
 
-        let word = if sheet.is_some() { "Clack" } else { "Click" };
-        let ink = egui::FontId::proportional((size * 0.88).max(9.0));
-        let gal = ui.painter().layout_no_wrap(word.into(), ink, th.text);
-        let pill = Rect::from_min_size(
-            pos2(area.right() + size * 0.6, area.center().y - gal.size().y / 2.0 - 2.0),
-            gal.size() + vec2(size, 4.0),
-        );
-        let b = ui.interact(pill.expand(3.0), ui.scope_id().with(("turn", root)), Sense::click());
-        b.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{word} paragraph {n}")));
-        let (fill, ink) = if b.hovered() { (th.accent, th.on_accent()) } else { (th.panel, th.text) };
-        ui.painter().rect(pill, size * 0.35, fill, Stroke::new(1.0, th.outline), StrokeKind::Middle);
-        ui.painter().galley_with_override_text_color(pill.center() - gal.size() / 2.0, gal, ink);
-        if b.on_hover_cursor(CursorIcon::PointingHand).clicked() {
-            app.canvas.para = Some((root, Para::Turn));
+        // Rounded like whatever it sits on, and tinted with its colour.
+        let p = ui.painter().clone();
+        let round = if sheet.is_some() { (9.0 * z).clamp(3.0, 14.0) } else { (7.0 * z).clamp(2.0, 12.0) };
+        let round = egui::CornerRadius { sw: Default::default(), se: Default::default(), ..round.into() };
+        let tint = if resp.hovered() { 0.75 } else { 0.5 };
+        let shade = alpha(Color32::BLACK, if th.dark { 0.30 } else { 0.13 });
+        let shadow = bar.translate(vec2(1.5, 3.0) * z);
+        p.add(egui::epaint::RectShape::filled(shadow, round, shade).with_blur_width(5.0 * z));
+        p.rect_filled(bar, round, mix(th.panel, th.card(app.doc.nodes[&root].color), tint));
+        paint_grain(&p, &app.grain, bar, round, app.settings.grain * 0.35);
+        p.rect_stroke(bar, round, Stroke::new(1.0, th.outline), StrokeKind::Middle);
+
+        // Buttons from the right, as many as there is room to use.
+        let size = 14.0 * z;
+        let quiet = mix(th.muted, th.text, 0.45);
+        let mut right = bar.right() - 5.0 * z;
+        if z > 0.4 {
+            for (i, name) in ["Remove", "More for"].into_iter().enumerate() {
+                let r = Rect::from_center_size(pos2(right - 10.0 * z, bar.center().y), Vec2::splat(20.0 * z));
+                right = r.left() - 2.0 * z;
+                let b = ui.interact(r, ui.scope_id().with((name, root)), Sense::click());
+                b.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{name} paragraph {n}")));
+                let hot = b.hovered();
+                if hot {
+                    let fill = if i == 0 { th.red } else { th.panel };
+                    p.rect(r, 5.0 * z, fill, Stroke::new(1.0, th.outline), StrokeKind::Middle);
+                }
+                let b = b.on_hover_cursor(CursorIcon::PointingHand);
+                if i == 0 {
+                    cross(&p, r.center(), size * 0.24, if hot { on_red(&th) } else { quiet });
+                    if b.on_hover_text("Move the paragraph to the shelf").clicked() {
+                        app.canvas.para = Some((root, Para::Remove));
+                    }
+                } else {
+                    for dx in [-0.27, 0.0, 0.27] {
+                        let ink = if hot { th.text } else { quiet };
+                        p.circle_filled(r.center() + vec2(dx * size, 0.0), size * 0.085, ink);
+                    }
+                    egui::Popup::menu(&b).show(|ui| paragraph_menu(app, ui, root));
+                }
+            }
+            let word = if sheet.is_some() { "Clack" } else { "Click" };
+            let gal = p.layout_no_wrap(word.into(), egui::FontId::proportional(size * 0.9), th.text);
+            let wide = gal.size().x + 14.0 * z;
+            let pill =
+                Rect::from_min_size(pos2(right - 2.0 * z - wide, bar.center().y - 10.0 * z), vec2(wide, 20.0 * z));
+            right = pill.left();
+            let b = ui.interact(pill, ui.scope_id().with(("turn", root)), Sense::click());
+            b.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{word} paragraph {n}")));
+            let (fill, ink) = if b.hovered() { (th.accent, th.on_accent()) } else { (th.panel, th.text) };
+            p.rect(pill, 5.0 * z, fill, Stroke::new(1.0, th.outline), StrokeKind::Middle);
+            p.galley_with_override_text_color(pill.center() - gal.size() / 2.0, gal, ink);
+            if b.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                app.canvas.para = Some((root, Para::Turn));
+            }
         }
 
-        // Then its menu, and the cross that removes all of it.
-        if z <= 0.4 {
-            continue;
-        }
-        let mut x = pill.right() + size * 0.3;
-        for (i, name) in ["More for", "Remove"].into_iter().enumerate() {
-            let r = Rect::from_min_size(pos2(x, pill.top()), Vec2::splat(pill.height()));
-            x = r.right() + size * 0.1;
-            let b = ui.interact(r, ui.scope_id().with((name, root)), Sense::click());
-            b.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{name} paragraph {n}")));
-            let hot = b.hovered();
-            if hot {
-                let fill = if i == 0 { th.panel } else { th.red };
-                ui.painter().rect(r, size * 0.35, fill, Stroke::new(1.0, th.outline), StrokeKind::Middle);
-            }
-            let c = r.center();
-            if i == 0 {
-                for dx in [-0.27, 0.0, 0.27] {
-                    ui.painter().circle_filled(
-                        c + vec2(dx * size, 0.0),
-                        size * 0.085,
-                        if hot { th.text } else { th.muted },
-                    );
-                }
-                egui::Popup::menu(&b).show(|ui| paragraph_menu(app, ui, root));
-                b.on_hover_cursor(CursorIcon::PointingHand);
-            } else {
-                cross(ui.painter(), c, size * 0.24, if hot { on_red(&th) } else { th.muted });
-                let b = b.on_hover_cursor(CursorIcon::PointingHand).on_hover_text("Move the paragraph to the shelf");
-                if b.clicked() {
-                    app.canvas.para = Some((root, Para::Remove));
-                }
+        // The longest description that fits.
+        let left = bar.left() + 10.0 * z;
+        let color = if resp.hovered() { th.text } else { quiet };
+        for text in [full, format!("¶ {n}{words}"), format!("¶ {n}")] {
+            let gal = p.layout_no_wrap(text, fonts::italic(size.max(8.5)), color);
+            if gal.size().x <= right - left - 4.0 * z {
+                p.galley(pos2(left, bar.center().y - gal.size().y / 2.0), gal, color);
+                break;
             }
         }
     }
@@ -929,6 +946,9 @@ fn cards(app: &mut App, ui: &mut Ui, sheets: &[Sheet]) {
         order.iter().rev().copied().find(|&id| id != from && app.canvas.card_rect(&app.doc, id).expand(6.0).contains(p))
     });
     let mut act = None;
+    let groups = app.groups();
+    let barred: BTreeSet<Id> =
+        groups.iter().filter(|g| !g.loose).filter_map(|g| Some(*g.paths.first()?.first()?)).collect();
 
     for id in order {
         let r = drawn_rect(app, id);
@@ -988,7 +1008,7 @@ fn cards(app: &mut App, ui: &mut Ui, sheets: &[Sheet]) {
         let mut p = ui.painter().clone();
         p.set_opacity((0.25 + t * 1.5).min(1.0));
         let selected = app.canvas.selected.contains(&id) || target == Some(id);
-        app.paint_card(&p, r, th.card(node.color), z, selected);
+        app.paint_card(&p, r, th.card(node.color), z, selected, barred.contains(&id));
         if app.canvas.editing == Some(id) {
             editor(app, ui, id, inner);
         } else {
@@ -1340,6 +1360,40 @@ fn paste(app: &mut App, ui: &Ui, text: &str, at: [f32; 2]) {
     app.touch();
 }
 
+/// Copies whatever is in hand: the open card, the selected cards, the chosen
+/// sentence, or a whole clicked paragraph.
+fn copy_key(app: &mut App, ui: &Ui) {
+    if !ui.input(|i| i.events.contains(&Event::Copy)) {
+        return;
+    }
+    let typing = app.canvas.editing.filter(|id| app.canvas.focus.is_some() || ui.memory(|m| m.has_focus(edit_id(*id))));
+    // The search box and the title copy for themselves, and so does an open
+    // card with some of its words selected.
+    if typing.is_none() && ui.ctx().egui_wants_keyboard_input()
+        || typing.is_some_and(|id| cursor(ui, id).is_some_and(|c| !c.is_empty()))
+    {
+        return;
+    }
+    let groups = app.groups();
+    let wanted: BTreeSet<Id> = match (app.canvas.editing, app.review.sentence()) {
+        (Some(id), _) => [id].into(),
+        (None, _) if !app.canvas.selected.is_empty() => app.canvas.selected.clone(),
+        (None, Some(id)) => [id].into(),
+        _ => BTreeSet::new(),
+    };
+    let text = if let (true, Some(id)) = (wanted.is_empty(), app.canvas.sheet) {
+        groups.iter().find(|g| g.nodes.contains(&id) && app.doc.is_clicked(g)).map(|g| app.doc.text_of(g))
+    } else {
+        let order = app.doc.reading_order().into_iter().filter(|id| wanted.contains(id));
+        Some(order.map(|id| app.doc.nodes[&id].text.trim().to_string()).collect::<Vec<_>>().join(" "))
+    };
+    if let Some(text) = text.filter(|t| !t.is_empty()) {
+        ui.input_mut(|i| i.events.retain(|e| *e != Event::Copy));
+        ui.ctx().copy_text(text);
+        app.say(ui.ctx(), "Copied", false);
+    }
+}
+
 fn canvas_keys(app: &mut App, ui: &Ui) {
     let hit = |m, k| ui.input_mut(|i| i.consume_key(m, k));
     if !app.canvas.selected.is_empty() {
@@ -1357,16 +1411,6 @@ fn canvas_keys(app: &mut App, ui: &Ui) {
             app.canvas.edit(&mut app.doc, id, None);
         } else if hit(Modifiers::NONE, Key::Escape) {
             app.canvas.selected.clear();
-        } else if ui.input(|i| i.events.contains(&Event::Copy)) {
-            let ids = &app.canvas.selected;
-            let mut all: Vec<Id> = Vec::new();
-            for id in app.doc.groups().iter().flat_map(|g| g.paths.iter().flatten()) {
-                if ids.contains(id) && !all.contains(id) {
-                    all.push(*id);
-                }
-            }
-            let text: Vec<&str> = all.iter().map(|i| app.doc.nodes[i].text.trim()).collect();
-            ui.ctx().copy_text(text.join(" "));
         }
     }
     if hit(Modifiers::COMMAND, Key::A) {
