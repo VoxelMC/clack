@@ -6,7 +6,7 @@ use crate::crash::{self, note};
 use crate::fonts::{self, Fonts};
 use crate::menu::Do;
 use crate::model::{Doc, Group, Id, Mark, Node};
-use crate::store::{Settings, Store, Sync};
+use crate::store::{SIZES, Settings, Store, Sync};
 use crate::theme::{self, Theme, alpha};
 use crate::{canvas, review};
 use egui::text::{LayoutJob, TextFormat};
@@ -109,6 +109,13 @@ enum Job {
     Doc(String, Box<Doc>),
     Settings(Settings),
     Flush(mpsc::Sender<()>),
+}
+
+/// What was sent to be saved is on the disk before the app is gone.
+impl Drop for Saver {
+    fn drop(&mut self) {
+        self.flush();
+    }
 }
 
 impl Saver {
@@ -1363,7 +1370,7 @@ impl App {
                 ui.end_row();
                 // Drag for a size, or click the number and type one.
                 ui.label("Text size");
-                let size = egui::Slider::new(&mut s.font_size, 10.0..=40.0)
+                let size = egui::Slider::new(&mut s.font_size, SIZES)
                     .step_by(0.5)
                     .suffix(" pt")
                     .custom_formatter(|n, _| n.to_string());

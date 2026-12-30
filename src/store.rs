@@ -45,6 +45,9 @@ impl Default for Settings {
     }
 }
 
+/// The text sizes there are to choose from.
+pub const SIZES: std::ops::RangeInclusive<f32> = 10.0..=40.0;
+
 #[derive(Clone, Debug)]
 pub struct Store {
     root: PathBuf,
@@ -79,7 +82,7 @@ impl Store {
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
         Settings {
-            font_size: s.font_size.clamp(12.0, 28.0),
+            font_size: s.font_size.clamp(*SIZES.start(), *SIZES.end()),
             ch: s.ch.clamp(20.0, 80.0),
             grain: s.grain.clamp(0.0, 1.0),
             volume: s.volume.clamp(0.0, 1.0),

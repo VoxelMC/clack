@@ -1422,7 +1422,7 @@ fn justified_paragraphs_reach_both_edges() {
 
 #[test]
 fn text_size_can_be_typed() {
-    let (mut h, _) = with(fan());
+    let (mut h, store) = with(fan());
     h.get_by_label("Look").click();
     settle(&mut h);
     let number = h.get_all_by_role(egui::Role::SpinButton).nth(1).unwrap().rect().center();
@@ -1439,6 +1439,10 @@ fn text_size_can_be_typed() {
     typed(&mut h, "900");
     key(&mut h, Modifiers::NONE, Key::Enter);
     assert_eq!(h.state().settings.font_size, 40.0);
+    // And it is still that size next time.
+    settle(&mut h);
+    drop(h);
+    assert_eq!(open(&store).state().settings.font_size, 40.0);
 }
 
 #[test]
