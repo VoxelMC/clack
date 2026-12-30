@@ -23,6 +23,14 @@ jobs:
           key: mac-${{ hashFiles('Cargo.lock') }}
       - run: cargo test --lib --test crash --locked
       - run: ./packaging/mac.sh
+      - name: Sign it
+        run: ./packaging/sign.sh
+        env:
+          MAC_CERT_P12: ${{ secrets.MAC_CERT_P12 }}
+          MAC_CERT_PASSWORD: ${{ secrets.MAC_CERT_PASSWORD }}
+          NOTARY_KEY: ${{ secrets.NOTARY_KEY }}
+          NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
+          NOTARY_ISSUER_ID: ${{ secrets.NOTARY_ISSUER_ID }}
       - name: Start it and look at it
         run: |
           lipo -archs dist/image/Clack.app/Contents/MacOS/clack

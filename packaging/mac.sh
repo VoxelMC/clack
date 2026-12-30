@@ -1,6 +1,7 @@
 #!/bin/sh
-# Builds dist/Clack.dmg: one app for both Apple Silicon and Intel Macs.
-# Run on a Mac, from the top of the repository.
+# Builds Clack.app, for both Apple Silicon and Intel Macs. packaging/sign.sh
+# then makes dist/Clack.dmg from it. Run both on a Mac, from the top of the
+# repository.
 set -eu
 export MACOSX_DEPLOYMENT_TARGET=11.0
 rustup target add aarch64-apple-darwin x86_64-apple-darwin
@@ -17,9 +18,3 @@ for s in 16 32 128 256 512; do
   sips -z $((s * 2)) $((s * 2)) assets/icon.png --out "dist/Clack.iconset/icon_${s}x${s}@2x.png" >/dev/null
 done
 iconutil -c icns dist/Clack.iconset -o "$app/Contents/Resources/Clack.icns"
-
-# Not an Apple developer signature, but Apple Silicon won't run without one.
-codesign --force --sign - "$app"
-codesign --verify --strict "$app"
-ln -s /Applications dist/image/Applications
-hdiutil create -volname Clack -srcfolder dist/image -format UDZO -ov dist/Clack.dmg
