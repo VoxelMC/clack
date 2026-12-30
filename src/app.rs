@@ -156,7 +156,7 @@ fn welcome() -> Doc {
     d.nodes.get_mut(&b).unwrap().text =
         "Not sure how it ends? Give a card two endings, and choose when you read it back.".into();
     d.add("Double-click anywhere to start a sentence. ↩ adds the next one, ⇧↩ tries it another way.", [680.0, 0.0], 3);
-    d.tidy(&|_| 116.0, 0.0);
+    d.tidy(&|_| 116.0);
     d
 }
 
@@ -244,6 +244,12 @@ impl App {
             self.groups = (self.rev, Rc::new(self.doc.groups()));
         }
         self.groups.1.clone()
+    }
+
+    /// Notes that things are elsewhere, though nothing was written.
+    pub fn moved(&mut self) {
+        self.rev += 1;
+        self.flights.clear();
     }
 
     /// Notes that the document changed.
@@ -506,7 +512,7 @@ impl App {
                         if ui.add_enabled(n > 0, egui::Button::new("›")).on_hover_text("Next").clicked() {
                             self.go_find(1);
                         }
-                        if ui.button("Done").clicked() {
+                        if close_button(ui, &self.theme, "Find").clicked() {
                             self.close_find();
                         }
                     });
@@ -894,8 +900,7 @@ impl App {
     fn tidy(&mut self) {
         self.checkpoint();
         let heights = self.canvas.heights.clone();
-        let sheet = review::width(self);
-        self.doc.tidy(&|id| heights.get(&id).copied().unwrap_or(80.0), sheet);
+        self.doc.tidy(&|id| heights.get(&id).copied().unwrap_or(80.0));
         self.canvas.fit = true;
     }
 
@@ -1161,35 +1166,40 @@ impl App {
     fn look_window(&mut self, ctx: &Context) {
         let mut open = self.show_look;
         let themes = self.themes.clone();
-        panel(ctx, "Look", &mut open, 290.0, |ui| {
+        panel(ctx, &self.theme.clone(), "Look", &mut open, 290.0, |ui| {
+            // Shorter lists in a short window, so that the sliders still fit.
+            let tall = ctx.content_rect().height();
             ui.label("Theme");
-            egui::ScrollArea::vertical().id_salt("themes").max_height(232.0).show(ui, |ui| {
-                for t in &themes {
-                    let on = t.name == self.theme.name;
-                    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::click());
-                    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, on, t.name));
-                    let edge =
-                        if on { Stroke::new(2.0, self.theme.accent) } else { Stroke::new(1.0, self.theme.outline) };
-                    ui.painter().rect(r.shrink(2.0), 6.0, t.bg, edge, StrokeKind::Middle);
-                    ui.painter().text(
-                        r.left_center() + vec2(12.0, 0.0),
-                        Align2::LEFT_CENTER,
-                        t.name,
-                        egui::FontId::proportional(14.0),
-                        t.text,
-                    );
-                    for (i, c) in [t.cards[0], t.cards[1], t.cards[2], t.accent].into_iter().enumerate() {
-                        let at = r.right_center() - vec2(14.0 + (3 - i) as f32 * 15.0, 0.0);
-                        ui.painter().circle(at, 5.5, c, Stroke::new(1.0, t.outline));
+            egui::ScrollArea::vertical().id_salt("themes").max_height((tall - 568.0).clamp(84.0, 232.0)).show(
+                ui,
+                |ui| {
+                    for t in &themes {
+                        let on = t.name == self.theme.name;
+                        let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::click());
+                        resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, on, t.name));
+                        let edge =
+                            if on { Stroke::new(2.0, self.theme.accent) } else { Stroke::new(1.0, self.theme.outline) };
+                        ui.painter().rect(r.shrink(2.0), 6.0, t.bg, edge, StrokeKind::Middle);
+                        ui.painter().text(
+                            r.left_center() + vec2(12.0, 0.0),
+                            Align2::LEFT_CENTER,
+                            t.name,
+                            egui::FontId::proportional(14.0),
+                            t.text,
+                        );
+                        for (i, c) in [t.cards[0], t.cards[1], t.cards[2], t.accent].into_iter().enumerate() {
+                            let at = r.right_center() - vec2(14.0 + (3 - i) as f32 * 15.0, 0.0);
+                            ui.painter().circle(at, 5.5, c, Stroke::new(1.0, t.outline));
+                        }
+                        if resp.clicked() && !on {
+                            self.theme = t.clone();
+                            self.settings.theme = t.name.into();
+                            self.settings_dirty = true;
+                            t.apply(ctx);
+                        }
                     }
-                    if resp.clicked() && !on {
-                        self.theme = t.clone();
-                        self.settings.theme = t.name.into();
-                        self.settings_dirty = true;
-                        t.apply(ctx);
-                    }
-                }
-            });
+                },
+            );
             ui.separator();
             ui.label(format!("Font: {}", self.settings.font));
             let hint = if self.fonts.loading() { "Finding your fonts…" } else { "Search your fonts" };
@@ -1198,18 +1208,17 @@ impl App {
             let names: Vec<String> =
                 self.fonts.names.iter().filter(|n| n.to_lowercase().contains(&find)).cloned().collect();
             let mut pick = None;
-            egui::ScrollArea::vertical().id_salt("fonts").max_height(120.0).auto_shrink([false, true]).show_rows(
-                ui,
-                24.0,
-                names.len(),
-                |ui, rows| {
+            egui::ScrollArea::vertical()
+                .id_salt("fonts")
+                .max_height((tall - 680.0).clamp(56.0, 120.0))
+                .auto_shrink([false, true])
+                .show_rows(ui, 24.0, names.len(), |ui, rows| {
                     for n in &names[rows] {
                         if ui.selectable_label(*n == self.settings.font, n).clicked() {
                             pick = Some(n.clone());
                         }
                     }
-                },
-            );
+                });
             if let Some(n) = pick {
                 if self.fonts.apply(ctx, &n) {
                     self.settings.font = n;
@@ -1223,6 +1232,9 @@ impl App {
             let s = &mut self.settings;
             let mut changed = false;
             egui::Grid::new("sliders").num_columns(2).show(ui, |ui| {
+                ui.label("Width").on_hover_text("How many characters fit across a card or a paragraph");
+                changed |= ui.add(egui::Slider::new(&mut s.ch, 20.0..=80.0).step_by(1.0).suffix(" ch")).changed();
+                ui.end_row();
                 for (label, value, range) in [
                     ("Text size", &mut s.font_size, 12.0..=28.0),
                     ("Grain", &mut s.grain, 0.0..=1.0),
@@ -1248,7 +1260,7 @@ impl App {
 
     fn shelf_window(&mut self, ctx: &Context) {
         let mut open = self.show_shelf;
-        panel(ctx, "Shelf", &mut open, 300.0, |ui| {
+        panel(ctx, &self.theme.clone(), "Shelf", &mut open, 300.0, |ui| {
             if self.doc.shelf.is_empty() {
                 ui.label(
                     egui::RichText::new("Deleted sentences and the versions you don't keep wait here.")
@@ -1313,7 +1325,7 @@ impl App {
 
     fn help_window(&mut self, ctx: &Context) {
         let mut open = self.show_help;
-        panel(ctx, "Keys", &mut open, 350.0, |ui| {
+        panel(ctx, &self.theme.clone(), "Keys", &mut open, 350.0, |ui| {
             let c = |k| keys(ctx, Modifiers::COMMAND, k);
             let rows: Vec<(&str, String)> = vec![
                 ("Click or clack everything", c(Key::Enter)),
@@ -1380,16 +1392,39 @@ impl App {
 }
 
 /// A small window that opens under the top-right buttons.
-fn panel(ctx: &Context, title: &str, open: &mut bool, width: f32, add: impl FnOnce(&mut Ui)) {
-    egui::Window::new(title)
-        .open(open)
-        .resizable(false)
-        .collapsible(false)
-        .anchor(Align2::RIGHT_TOP, [-14.0, 62.0])
-        .show(ctx, |ui| {
+fn panel(ctx: &Context, th: &Theme, title: &str, open: &mut bool, width: f32, add: impl FnOnce(&mut Ui)) {
+    if !*open {
+        return;
+    }
+    egui::Window::new(title).title_bar(false).resizable(false).anchor(Align2::RIGHT_TOP, [-14.0, 62.0]).show(
+        ctx,
+        |ui| {
             ui.set_width(width);
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(title).size(19.0));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if close_button(ui, th, title).clicked() {
+                        *open = false;
+                    }
+                });
+            });
+            ui.separator();
             add(ui);
-        });
+        },
+    );
+}
+
+/// A cross that lights up under the mouse.
+fn close_button(ui: &mut Ui, th: &Theme, what: &str) -> egui::Response {
+    let (r, resp) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Close {what}")));
+    let hot = resp.hovered() || resp.has_focus();
+    if hot {
+        let r = if resp.is_pointer_button_down_on() { r.shrink(1.0) } else { r };
+        ui.painter().rect(r, 6.0, th.red, Stroke::new(1.0, th.outline), StrokeKind::Inside);
+    }
+    canvas::cross(ui.painter(), r.center(), 4.6, if hot { canvas::on_red(th) } else { th.text });
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Close")
 }
 
 impl eframe::App for App {

@@ -16,6 +16,9 @@ pub struct Settings {
     pub theme: String,
     pub font: String,
     pub font_size: f32,
+    /// How many characters fit across a card or a paragraph: the width of a 0
+    /// in the writing font, like `ch` in CSS.
+    pub ch: f32,
     pub grain: f32,
     pub volume: f32,
     pub motion: bool,
@@ -29,6 +32,7 @@ impl Default for Settings {
             theme: "Cut Paper".into(),
             font: "Lora".into(),
             font_size: 17.0,
+            ch: 36.0,
             grain: 0.6,
             volume: 0.7,
             motion: true,
@@ -73,6 +77,7 @@ impl Store {
             .unwrap_or_default();
         Settings {
             font_size: s.font_size.clamp(12.0, 28.0),
+            ch: s.ch.clamp(20.0, 80.0),
             grain: s.grain.clamp(0.0, 1.0),
             volume: s.volume.clamp(0.0, 1.0),
             ..s

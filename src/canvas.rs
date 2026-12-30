@@ -3,7 +3,7 @@
 use crate::app::{App, alive};
 use crate::audio::Sound;
 use crate::fonts;
-use crate::model::{CARD_W, Doc, GAP_X, Id, Mark, split_sentences};
+use crate::model::{Doc, GAP_X, Id, Mark, Slab, restack, split_sentences};
 use crate::review::{self, Sheet};
 use crate::theme::{CARD_HUES, alpha, mix, paint_grain};
 use egui::text::{CCursor, CCursorRange};
@@ -11,10 +11,10 @@ use egui::{
     Align2, Color32, Context, CursorIcon, Event, Key, Modifiers, MouseWheelSource, MouseWheelUnit, PointerButton, Pos2,
     Rect, Sense, Shape, Stroke, StrokeKind, Ui, Vec2, pos2, vec2,
 };
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
-const PAD: f32 = 14.0;
+pub const PAD: f32 = 14.0;
 const HUES: u8 = CARD_HUES as u8;
 
 pub struct State {
@@ -22,6 +22,11 @@ pub struct State {
     pub zoom: f32,
     pub fit: bool,
     pub heights: HashMap<Id, f32>,
+    /// How tall clicked paragraphs are, by first sentence.
+    sheet_heights: HashMap<Id, f32>,
+    /// The width that these heights are for.
+    measured: f32,
+    fitted: Option<Fitted>,
     pub rect: Rect,
     selected: BTreeSet<Id>,
     editing: Option<Id>,
@@ -55,6 +60,18 @@ pub struct State {
     pub sheet: Option<Id>,
 }
 
+/// The layout from before the width was changed. Trying out widths starts from
+/// it each time, so going back to a width brings its layout back.
+struct Fitted {
+    width: f32,
+    pos: BTreeMap<Id, [f32; 2]>,
+    heights: HashMap<Id, f32>,
+    sheet_heights: HashMap<Id, f32>,
+    clicked: BTreeSet<Id>,
+    /// Where things went. If they are elsewhere now, this is out of date.
+    result: BTreeMap<Id, [f32; 2]>,
+}
+
 impl Default for State {
     fn default() -> Self {
         Self {
@@ -62,6 +79,9 @@ impl Default for State {
             zoom: 1.0,
             fit: true,
             heights: HashMap::new(),
+            sheet_heights: HashMap::new(),
+            measured: 0.0,
+            fitted: None,
             rect: Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 700.0)),
             selected: BTreeSet::new(),
             editing: None,
@@ -96,7 +116,7 @@ impl State {
 
     pub fn card_rect(&self, doc: &Doc, id: Id) -> Rect {
         let h = self.heights.get(&id).copied().unwrap_or(80.0);
-        Rect::from_min_size(self.to_screen(doc.nodes[&id].pos), vec2(CARD_W, h) * self.zoom)
+        Rect::from_min_size(self.to_screen(doc.nodes[&id].pos), vec2(doc.width, h) * self.zoom)
     }
 
     pub fn current(&self) -> Option<Id> {
@@ -128,7 +148,7 @@ impl State {
         let Some(n) = doc.nodes.get(&id) else { return };
         if self.zoom < 0.6 {
             self.zoom = 0.9;
-            self.pan = self.rect.size() / 2.0 - vec2(n.pos[0] + CARD_W / 2.0, n.pos[1]) * self.zoom;
+            self.pan = self.rect.size() / 2.0 - vec2(n.pos[0] + doc.width / 2.0, n.pos[1]) * self.zoom;
             self.glide = None;
         }
         if doc.clicked.contains(&id) {
@@ -200,6 +220,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     app.paint_paper(ui.painter(), rect);
 
     let bg = ui.interact(rect, ui.scope_id().with("canvas"), Sense::click_and_drag());
+    keep_width(app, ui);
     navigate(app, ui, &bg);
     measure(app, ui);
     if std::mem::take(&mut app.canvas.fit) {
@@ -233,6 +254,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
 
     measure(app, ui);
     let sheets = sheets(app, ui.ctx());
+    app.canvas.sheet_heights = sheets.iter().map(|s| (s.root, s.rect.height() / app.canvas.zoom)).collect();
     links(app, ui);
     bars(app, ui, &sheets);
     review::show(app, ui, &sheets);
@@ -486,7 +508,7 @@ fn fit(app: &mut App, ctx: &Context) {
     let mut all = bodies(app, ctx).iter().fold(Rect::NOTHING, |a, b| a.union(b.all()));
     let c = &mut app.canvas;
     for (id, n) in app.doc.nodes.iter().filter(|(id, _)| !app.doc.clicked.contains(id)) {
-        all = all.union(Rect::from_min_size(Pos2::from(n.pos), vec2(CARD_W, c.height(*id))));
+        all = all.union(Rect::from_min_size(Pos2::from(n.pos), vec2(app.doc.width, c.height(*id))));
     }
     if all.is_positive() {
         let room = c.rect.size() - vec2(120.0, 90.0);
@@ -561,7 +583,7 @@ fn dots(app: &App, ui: &Ui) {
 
 fn galley(app: &App, ui: &Ui, id: Id) -> Arc<egui::Galley> {
     let z = app.canvas.zoom;
-    let job = app.text_job(id, &app.doc.nodes[&id], app.settings.font_size * z, (CARD_W - 2.0 * PAD) * z);
+    let job = app.text_job(id, &app.doc.nodes[&id], app.settings.font_size * z, (app.doc.width - 2.0 * PAD) * z);
     ui.painter().layout_job(job)
 }
 
@@ -571,6 +593,110 @@ fn measure(app: &mut App, ui: &Ui) {
     let heights =
         app.doc.nodes.keys().map(|&id| (id, galley(app, ui, id).size().y.max(line) / z + 2.0 * PAD)).collect();
     app.canvas.heights = heights;
+    app.canvas.measured = app.doc.width;
+}
+
+/// Makes cards and paragraphs as wide as the settings say, which also follows
+/// the font and its size. Everything keeps its place next to everything else.
+fn keep_width(app: &mut App, ui: &Ui) {
+    let ctx = ui.ctx();
+    let zero = ctx.fonts_mut(|f| f.glyph_width(&fonts::text(app.settings.font_size), '0'));
+    let width = (zero * app.settings.ch + 2.0 * PAD).round();
+    if zero <= 0.0 || (app.doc.width - width).abs() < 0.5 {
+        return;
+    }
+    let place = |d: &Doc| -> BTreeMap<Id, [f32; 2]> { d.nodes.iter().map(|(id, n)| (*id, n.pos)).collect() };
+    let sheet_heights = |app: &mut App| -> HashMap<Id, f32> {
+        let (groups, z) = (app.groups(), app.canvas.zoom);
+        let clicked = groups.iter().filter(|g| app.doc.is_clicked(g));
+        clicked.filter_map(|g| review::lay(app, ctx, g, 0)).map(|s| (s.root, s.rect.height() / z)).collect()
+    };
+    let now = place(&app.doc);
+    let base = match app.canvas.fitted.take() {
+        Some(f) if f.result == now && f.clicked == app.doc.clicked => f,
+        _ => {
+            if app.canvas.measured != app.doc.width {
+                measure(app, ui);
+                app.canvas.sheet_heights = sheet_heights(app);
+            }
+            Fitted {
+                width: app.doc.width,
+                pos: now,
+                heights: app.canvas.heights.clone(),
+                sheet_heights: app.canvas.sheet_heights.clone(),
+                clicked: app.doc.clicked.clone(),
+                result: BTreeMap::new(),
+            }
+        }
+    };
+    // Keep looking at the same part.
+    let middle = app.canvas.to_world(app.canvas.rect.center())[0];
+    let along = (middle - app.doc.left()) / app.doc.width;
+    for (id, n) in &mut app.doc.nodes {
+        n.pos = base.pos[id];
+    }
+    app.doc.width = base.width;
+    app.doc.set_width(width);
+    app.canvas.pan.x -= (app.doc.left() + along * width - middle) * app.canvas.zoom;
+    app.canvas.glide = None;
+    app.moved();
+    measure(app, ui);
+    let sheets = sheet_heights(app);
+    app.canvas.sheet_heights.clone_from(&sheets);
+
+    // Lines break elsewhere now, so everything is a different height. Hidden
+    // cards line up among themselves, for when their paragraph is clacked.
+    let groups = app.groups();
+    let (doc, tall) = (&app.doc, &app.canvas.heights);
+    let card = |id: Id, after: BTreeSet<usize>| Slab {
+        top: doc.nodes[&id].pos[1],
+        was: base.heights.get(&id).copied().unwrap_or(tall[&id]),
+        now: tall[&id],
+        left: doc.nodes[&id].pos[0],
+        right: doc.nodes[&id].pos[0] + width,
+        after,
+    };
+    let stack = |ids: &[Id]| -> Vec<Slab> {
+        let at: HashMap<Id, usize> = ids.iter().enumerate().map(|(i, id)| (*id, i)).collect();
+        let mut after = vec![BTreeSet::new(); ids.len()];
+        for (a, b) in &doc.links {
+            if let (Some(a), Some(b)) = (at.get(a), at.get(b)) {
+                after[*b].insert(*a);
+            }
+        }
+        ids.iter().zip(after).map(|(id, a)| card(*id, a)).collect()
+    };
+    let loose: Vec<Id> = doc.nodes.keys().copied().filter(|id| !doc.clicked.contains(id)).collect();
+    let mut slabs = stack(&loose);
+    let clicked: Vec<_> = groups.iter().filter(|g| doc.is_clicked(g)).collect();
+    for g in &clicked {
+        let root = g.paths[0][0];
+        let edge = |i: usize| g.nodes.iter().map(move |id| doc.nodes[id].pos[i]);
+        let (left, right) = (edge(0).fold(f32::INFINITY, f32::min), edge(0).fold(f32::NEG_INFINITY, f32::max));
+        let left = (left + right) / 2.0;
+        let now = sheets.get(&root).copied().unwrap_or(80.0);
+        slabs.push(Slab {
+            top: edge(1).fold(f32::INFINITY, f32::min),
+            was: base.sheet_heights.get(&root).copied().unwrap_or(now),
+            now,
+            left,
+            right: left + width,
+            after: BTreeSet::new(),
+        });
+    }
+    let tops = restack(&slabs);
+    let mut go: Vec<(Id, f32)> = loose.iter().copied().zip(tops.iter().copied()).collect();
+    for (g, top) in clicked.iter().zip(&tops[loose.len()..]) {
+        let ids: Vec<Id> = g.nodes.iter().copied().collect();
+        let inside = restack(&stack(&ids));
+        let first = inside.iter().copied().fold(f32::INFINITY, f32::min);
+        go.extend(ids.into_iter().zip(inside.into_iter().map(|y| y - first + top)));
+    }
+    for (id, y) in go {
+        app.doc.nodes.get_mut(&id).unwrap().pos[1] = y;
+    }
+    app.moved();
+    app.canvas.fitted = Some(Fitted { result: place(&app.doc), ..base });
 }
 
 /// Where a card is drawn: its place, or on its way there.
@@ -590,7 +716,7 @@ fn flying(app: &App, ui: &Ui) {
         let mut p = ui.painter().clone();
         p.set_opacity(1.0 - t * t);
         let at = app.canvas.to_screen(from);
-        let r = Rect::from_min_size(at + (to.min - at) * spring(t), vec2(CARD_W, app.canvas.height(*id)) * z);
+        let r = Rect::from_min_size(at + (to.min - at) * spring(t), vec2(app.doc.width, app.canvas.height(*id)) * z);
         app.paint_card(&p, r, app.theme.card(n.color), z, false, false);
         p.galley(r.min + Vec2::splat(PAD * z), galley(app, ui, *id), app.theme.text);
     }
@@ -817,11 +943,11 @@ fn bars(app: &mut App, ui: &mut Ui, sheets: &[Sheet]) {
     }
 }
 
-fn on_red(th: &crate::theme::Theme) -> Color32 {
+pub fn on_red(th: &crate::theme::Theme) -> Color32 {
     if crate::theme::contrast(Color32::BLACK, th.red) > 5.0 { Color32::BLACK } else { Color32::WHITE }
 }
 
-fn cross(p: &egui::Painter, at: Pos2, x: f32, ink: Color32) {
+pub fn cross(p: &egui::Painter, at: Pos2, x: f32, ink: Color32) {
     let line = Stroke::new((x * 0.42).max(1.0), ink);
     p.line_segment([at - vec2(x, x), at + vec2(x, x)], line);
     p.line_segment([at - vec2(x, -x), at + vec2(x, -x)], line);
@@ -934,7 +1060,7 @@ fn whole(app: &mut App, ctx: &Context, root: Id, what: Para) {
             app.say(ctx, format!("Copied ¶ {}", i + 1), false);
         }
         Para::Duplicate => {
-            let wide = bodies(app, ctx).iter().find(|b| b.nodes == g.nodes).map_or(CARD_W, |b| b.all().width());
+            let wide = bodies(app, ctx).iter().find(|b| b.nodes == g.nodes).map_or(app.doc.width, |b| b.all().width());
             let mut new = BTreeSet::new();
             app.rearrange(ctx, |doc| {
                 new = doc.duplicate(g, wide + GAP_X * 1.6);
@@ -1229,7 +1355,8 @@ fn perform(app: &mut App, ui: &Ui, act: Act, target: Option<Id>) {
                 }
             } else if let Some(color) = app.doc.nodes.get(&from).map(|n| n.color) {
                 let w = app.canvas.to_world(at);
-                let id = app.doc.add("", [w[0] - CARD_W / 2.0, w[1]], color);
+                let left = w[0] - app.doc.width / 2.0;
+                let id = app.doc.add("", [left, w[1]], color);
                 app.doc.link(from, id);
                 app.canvas.edit(&mut app.doc, id, None);
             }

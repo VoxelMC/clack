@@ -10,6 +10,7 @@ pub type Path = Vec<Id>;
 
 /// Most versions of one paragraph that review will lay out at once.
 pub const MAX_VARIANTS: usize = 48;
+/// How wide cards were before the width could be set.
 pub const CARD_W: f32 = 280.0;
 pub const GAP_X: f32 = 44.0;
 pub const GAP_Y: f32 = 34.0;
@@ -68,6 +69,9 @@ pub struct Doc {
     #[serde(default)]
     pub shelf: Vec<Shelved>,
     pub next_id: Id,
+    /// How wide cards and paragraphs were when they were put where they are.
+    #[serde(default = "first_width")]
+    pub width: f32,
     /// Read from older files only; `repair` turns it into `clicked`.
     #[serde(default, skip_serializing)]
     pub stage: Stage,
@@ -77,6 +81,44 @@ pub struct Doc {
     /// Versions whose box is unticked, in paragraphs that are clicked.
     #[serde(default)]
     pub unticked: BTreeSet<Path>,
+}
+
+fn first_width() -> f32 {
+    CARD_W
+}
+
+/// Something on the canvas that is about to change height.
+pub struct Slab {
+    pub top: f32,
+    pub was: f32,
+    pub now: f32,
+    pub left: f32,
+    pub right: f32,
+    /// What is linked to it from above.
+    pub after: BTreeSet<usize>,
+}
+
+/// New tops for things whose heights changed, so that the gap under each one
+/// stays as it was. Whatever has nothing above it stays put.
+pub fn restack(slabs: &[Slab]) -> Vec<f32> {
+    let mut order: Vec<usize> = (0..slabs.len()).collect();
+    order.sort_by(|a, b| slabs[*a].top.total_cmp(&slabs[*b].top));
+    let mut tops: Vec<f32> = slabs.iter().map(|s| s.top).collect();
+    for (k, &i) in order.iter().enumerate() {
+        let s = &slabs[i];
+        let above = order[..k].iter().filter_map(|&j| {
+            let o = &slabs[j];
+            let gap = s.top - o.top - o.was;
+            let over = s.after.contains(&j) || o.left < s.right && s.left < o.right;
+            (over && gap >= 0.0).then_some((tops[j] + o.now, gap))
+        });
+        let above: Vec<(f32, f32)> = above.collect();
+        // Follow the nearest, and keep clear of the rest.
+        if let Some((bottom, gap)) = above.iter().min_by(|a, b| a.1.total_cmp(&b.1)) {
+            tops[i] = above.iter().map(|(b, g)| b + g.min(GAP_Y)).fold(bottom + gap, f32::max);
+        }
+    }
+    tops
 }
 
 /// One paragraph, in all of its versions.
@@ -92,7 +134,23 @@ pub struct Group {
 
 impl Doc {
     pub fn new(title: &str) -> Self {
-        Self { title: title.into(), next_id: 1, ..Default::default() }
+        Self { title: title.into(), next_id: 1, width: CARD_W, ..Default::default() }
+    }
+
+    /// Spreads everything out, or draws it in, for another width, so that what
+    /// was side by side still is.
+    pub fn set_width(&mut self, width: f32) {
+        let left = self.left();
+        for n in self.nodes.values_mut() {
+            n.pos[0] = left + (n.pos[0] - left) * width / self.width;
+        }
+        self.width = width;
+    }
+
+    /// The left edge of everything.
+    pub fn left(&self) -> f32 {
+        let left = self.nodes.values().map(|n| n.pos[0]).fold(f32::INFINITY, f32::min);
+        if left.is_finite() { left } else { 0.0 }
     }
 
     pub fn add(&mut self, text: &str, pos: [f32; 2], color: u8) -> Id {
@@ -178,7 +236,7 @@ impl Doc {
         let siblings: BTreeSet<Id> = parents.iter().flat_map(|p| self.children(*p)).chain([of]).collect();
         let right = siblings.iter().filter_map(|s| self.nodes.get(s)).map(|s| s.pos[0]).fold(n.pos[0], f32::max);
         let color = (n.color + siblings.len() as u8) % colors.max(1);
-        let id = self.add("", [right + CARD_W + GAP_X, n.pos[1]], color);
+        let id = self.add("", [right + self.width + GAP_X, n.pos[1]], color);
         for p in parents {
             self.links.push((p, id));
         }
@@ -324,7 +382,7 @@ impl Doc {
         let (mut column, mut start) = (0usize, f32::NEG_INFINITY);
         let mut keyed: Vec<(usize, f32, Group)> = Vec::new();
         for (at, g) in found {
-            if at[0] - start > CARD_W * 0.75 {
+            if at[0] - start > self.width * 0.75 {
                 column += 1;
                 start = at[0];
             }
@@ -393,7 +451,7 @@ impl Doc {
                     p[i]
                 } else {
                     let mut n = self.nodes[&p[i]].clone();
-                    n.pos[0] += *copies as f32 * (CARD_W + GAP_X);
+                    n.pos[0] += *copies as f32 * (self.width + GAP_X);
                     let id = self.add("", n.pos, n.color);
                     self.nodes.insert(id, n);
                     id
@@ -430,7 +488,7 @@ impl Doc {
 
     /// Lines the paragraphs up as columns, with versions side by side.
     /// `sheet` is how wide a paragraph is while it is clicked together.
-    pub fn tidy(&mut self, height: &dyn Fn(Id) -> f32, sheet: f32) {
+    pub fn tidy(&mut self, height: &dyn Fn(Id) -> f32) {
         let groups = self.groups();
         let left = self.nodes.values().map(|n| n.pos[0]).fold(f32::INFINITY, f32::min);
         let top = self.nodes.values().map(|n| n.pos[1]).fold(f32::INFINITY, f32::min);
@@ -462,18 +520,18 @@ impl Doc {
                 rows.entry(depth.get(&n).copied().unwrap_or(0)).or_default().push(n);
             }
             let widest = rows.values().map(Vec::len).max().unwrap_or(1) as f32;
-            let width = widest * CARD_W + (widest - 1.0) * GAP_X;
+            let width = widest * self.width + (widest - 1.0) * GAP_X;
             let mut y = top;
             for row in rows.values_mut() {
                 row.sort_by(|a, b| self.nodes[a].pos[0].total_cmp(&self.nodes[b].pos[0]));
-                let w = row.len() as f32 * CARD_W + (row.len() as f32 - 1.0) * GAP_X;
+                let w = row.len() as f32 * self.width + (row.len() as f32 - 1.0) * GAP_X;
                 for (i, id) in row.iter().enumerate() {
-                    let px = x + (width - w) / 2.0 + i as f32 * (CARD_W + GAP_X);
+                    let px = x + (width - w) / 2.0 + i as f32 * (self.width + GAP_X);
                     self.nodes.get_mut(id).unwrap().pos = [px, y];
                 }
                 y += row.iter().map(|&n| height(n)).fold(0.0, f32::max) + GAP_Y;
             }
-            x += if self.is_clicked(&g) { width.max(sheet) } else { width } + GAP_X * 1.6;
+            x += width + GAP_X * 1.6;
         }
         for g in groups.iter().filter(|g| g.loose && !self.is_clicked(g)).cloned().collect::<Vec<_>>() {
             for id in &g.nodes {
@@ -488,7 +546,7 @@ impl Doc {
         let mut ids = Vec::new();
         let paragraphs: Vec<Vec<String>> = split_paragraphs(text).iter().map(|p| split_sentences(p)).collect();
         for (i, p) in paragraphs.iter().filter(|p| !p.is_empty()).enumerate() {
-            let x = at[0] + i as f32 * (CARD_W + GAP_X * 1.6);
+            let x = at[0] + i as f32 * (self.width + GAP_X * 1.6);
             let color = (self.groups().len() as u8) % colors.max(1);
             let (mut y, mut last) = (at[1], None);
             for s in p {
@@ -619,10 +677,10 @@ impl Doc {
 
     /// Lines up the cards of one paragraph and leaves the rest alone.
     pub fn tidy_group(&mut self, g: &Group, height: &dyn Fn(Id) -> f32) {
-        let mut part = Doc::new("");
+        let mut part = Doc { width: self.width, ..Doc::new("") };
         part.nodes = g.nodes.iter().map(|id| (*id, self.nodes[id].clone())).collect();
         part.links = self.links.iter().copied().filter(|l| g.nodes.contains(&l.0)).collect();
-        part.tidy(height, 0.0);
+        part.tidy(height);
         self.nodes.append(&mut part.nodes);
     }
 
@@ -697,6 +755,9 @@ impl Doc {
 
     /// Drops anything a damaged or hand-edited file could trip over.
     pub fn repair(&mut self) {
+        if !(100.0..=5000.0).contains(&self.width) {
+            self.width = CARD_W;
+        }
         let links = std::mem::take(&mut self.links);
         for (a, b) in links {
             self.link(a, b);
@@ -1147,10 +1208,37 @@ mod tests {
     }
 
     #[test]
+    fn restacking_keeps_gaps() {
+        let slab = |top, was, now, left: f32, after: &[usize]| Slab {
+            top,
+            was,
+            now,
+            left,
+            right: left + 100.0,
+            after: after.iter().copied().collect(),
+        };
+        // One over two side by side, over one, with one apart from it all.
+        let make = |now: [f32; 5]| {
+            restack(&[
+                slab(0.0, 50.0, now[0], 100.0, &[]),
+                slab(80.0, 50.0, now[1], 0.0, &[0]),
+                slab(80.0, 90.0, now[2], 200.0, &[0]),
+                slab(200.0, 50.0, now[3], 100.0, &[1, 2]),
+                slab(40.0, 50.0, now[4], 900.0, &[]),
+            ])
+        };
+        assert_eq!(make([50.0, 50.0, 90.0, 50.0, 50.0]), [0.0, 80.0, 80.0, 200.0, 40.0]);
+        assert_eq!(make([70.0, 50.0, 100.0, 50.0, 99.0]), [0.0, 100.0, 100.0, 230.0, 40.0]);
+        assert_eq!(make([30.0, 30.0, 60.0, 50.0, 10.0]), [0.0, 60.0, 60.0, 150.0, 40.0]);
+        // The shorter one is the taller one now.
+        assert_eq!(make([50.0, 150.0, 90.0, 50.0, 50.0])[3], 264.0);
+    }
+
+    #[test]
     fn tidy_never_overlaps() {
         let mut d = fan();
         d.import("Exes. Whys.", [5.0, 5.0], 6);
-        d.tidy(&|_| 80.0, 500.0);
+        d.tidy(&|_| 80.0);
         let p: Vec<[f32; 2]> = d.nodes.values().map(|n| n.pos).collect();
         for (i, a) in p.iter().enumerate() {
             for b in &p[i + 1..] {

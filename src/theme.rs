@@ -238,6 +238,7 @@ impl Theme {
         let shadow = alpha(Color32::BLACK, if self.dark { 0.35 } else { 0.14 });
         v.popup_shadow = egui::Shadow { offset: [2, 4], blur: 12, spread: 0, color: shadow };
         v.window_shadow = v.popup_shadow;
+        v.interact_cursor = Some(egui::CursorIcon::PointingHand);
         let soft = mix(self.panel, self.text, 0.07);
         let warm = mix(self.panel, self.accent, 0.22);
         for (w, fill) in [

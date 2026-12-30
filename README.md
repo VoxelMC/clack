@@ -19,13 +19,15 @@ A paragraph has a × of its own, which moves all of it to the Shelf. The … bes
 
 Paragraphs read left to right across the canvas, then top to bottom. The ¶ numbers show the order. A card with no links stays out of the text unless you right-click it and choose "Use as its own paragraph". Copied and exported text leaves out sentences marked cut.
 
+Cards and paragraphs share one width, which you set in **Look** in `ch`: how many characters fit on a line. Change it and everything keeps its place next to everything else.
+
 Drag on empty canvas to select several cards, holding Shift to add to what's selected. Drag with the right button to move around, and turn the mouse wheel to zoom in on the pointer. On a trackpad, two fingers move around and a pinch zooms. ⇧ with the wheel moves sideways. ⌘C copies the card or sentence you clicked, or the whole of a clicked paragraph. **Find** (⌘F) lights up every match, in cards and paragraphs alike. ↩ goes to the next one and ⇧↩ to the one before. All the shortcuts are under **Keys**.
 
 ## Install
 
 Open the latest run under **Actions → build** and download the file for your computer.
 
-**Mac:** open `Clack.dmg` and drag Clack to Applications. The app isn't signed with an Apple developer certificate, so the first time, macOS will refuse to open it. Go to System Settings → Privacy & Security and choose **Open Anyway**.
+**Mac:** open `Clack.dmg` and drag Clack to Applications. If the build wasn't signed with an Apple developer certificate, macOS will refuse to open it the first time. Go to System Settings → Privacy & Security and choose **Open Anyway**.
 
 **Windows:** run `clack.exe`. If SmartScreen appears, choose More info → Run anyway.
 
@@ -49,7 +51,21 @@ Clack saves a text file with the error, where in the code it happened, your syst
 
 ## Build it yourself
 
-Install [Rust](https://rustup.rs), then run `cargo run --release`. On Linux you also need `libasound2-dev`. `./packaging/mac.sh` makes the Mac disk image.
+Install [Rust](https://rustup.rs), then run `cargo run --release`. On Linux you also need `libasound2-dev`. `./packaging/mac.sh && ./packaging/sign.sh` makes the Mac disk image, signed with your Developer ID if its certificate is in your keychain.
+
+### Signing the Mac builds
+
+GitHub signs each Mac build, and has Apple notarize it, once these are in the repository under Settings → Secrets and variables → Actions:
+
+| Secret | What it is |
+| --- | --- |
+| `MAC_CERT_P12` | Your **Developer ID Application** certificate and its key, exported from Keychain Access as a `.p12`, as base64: `base64 -i cert.p12 \| pbcopy` |
+| `MAC_CERT_PASSWORD` | The password you gave that `.p12` |
+| `NOTARY_KEY` | All the text of the `.p8` file for a team API key from App Store Connect, under Users and Access → Integrations |
+| `NOTARY_KEY_ID` | That key's ID |
+| `NOTARY_ISSUER_ID` | The issuer ID shown above the list of keys |
+
+Without them, builds still work but macOS warns about them.
 
 `cargo test` runs everything, including tests that drive the real interface. Set `CLACK_SHOTS=some/folder` to save screenshots from them.
 

@@ -90,7 +90,7 @@ fn fan() -> Doc {
     let w = d.add_variant(ids[1], 6);
     d.nodes.get_mut(&w).unwrap().text = "Silence was something you had to pay for.".into();
     d.link(w, ids[2]);
-    d.tidy(&|_| 110.0, 0.0);
+    d.tidy(&|_| 110.0);
     let more = d.import("I moved there in the spring. I told everyone it was for work.", [1100.0, 0.0], 6);
     d.nodes.get_mut(&more[1]).unwrap().color = 4;
     d
@@ -173,7 +173,7 @@ fn flags_and_highlights_come_back_on_the_cards() {
     // A rough drag inside the first line lights up whole words.
     let line = h.state().sentence_rects[&1];
     let z = h.state().canvas.zoom;
-    drag(&mut h, line.left_center() + vec2(46.0, 0.0) * z, line.left_center() + vec2(110.0, 0.0) * z);
+    drag(&mut h, line.left_center() + vec2(43.0, 0.0) * z, line.left_center() + vec2(102.0, 0.0) * z);
     let n = &h.state().doc.nodes[&1];
     assert_eq!(n.highlights.len(), 1);
     let lit: String = n.text.chars().skip(n.highlights[0].start).take(n.highlights[0].len()).collect();
@@ -234,7 +234,8 @@ fn a_clicked_paragraph_makes_room_and_moves() {
     key(&mut h, Modifiers::COMMAND, Key::Enter);
     settle(&mut h);
     let mut x: Vec<f32> = (0..4).map(|i| h.state().doc.nodes[&(i * 2 + 1)].pos[0]).collect();
-    assert!(x.windows(2).all(|w| w[1] - w[0] > 500.0), "{x:?}");
+    let wide = h.state().doc.width;
+    assert!(x.windows(2).all(|w| w[1] - w[0] > wide + 20.0), "{x:?}");
     // A second round finds the room already there.
     key(&mut h, Modifiers::COMMAND, Key::Enter);
     settle(&mut h);
@@ -563,7 +564,8 @@ fn copy_takes_whatever_is_in_hand() {
     settle(&mut h);
     assert_eq!(copied(&mut h), line);
     // One sentence of it.
-    let at = h.state().sentence_rects[&7].center();
+    // It runs onto a second line, so go by the end of it.
+    let at = h.state().sentence_rects[&7].left_bottom() + vec2(12.0, -6.0);
     click(&mut h, at);
     assert_eq!(copied(&mut h), "I told everyone it was for work.");
     // The search box keeps its own copying.
@@ -798,7 +800,7 @@ fn nothing_random_crashes_it() {
                 if p.x > 10.0 && p.x < 1230.0 && p.y > 60.0 && p.y < 795.0 { p } else { any }
             };
             let (p, q) = (spot(), spot());
-            let what = roll(15);
+            let what = roll(16);
             let trace = format!("seed {seed}, step {step}, action {what}, {p:?} to {q:?}");
             let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match what {
                 0 | 1 => click(&mut h, p),
@@ -822,6 +824,7 @@ fn nothing_random_crashes_it() {
                     h.event(Event::PointerMoved(p));
                     h.event(Event::MouseWheel { unit: Line, delta, phase: Move, source: Wheel, modifiers });
                 }
+                15 => h.state_mut().settings.ch = 20.0 + roll(61) as f32,
                 9 => h.event(Event::Paste("A b. C d.\n\nE f.".into())),
                 10 | 11 => {
                     let k =
@@ -902,7 +905,7 @@ fn a_hand_shows_what_can_be_moved() {
     settle(&mut h);
     let text = h.state().sentence_rects[&6];
     assert_eq!(at(&mut h, text.center()), Text);
-    assert_eq!(at(&mut h, text.left_top() - vec2(8.0, 8.0)), Grab);
+    assert_eq!(at(&mut h, text.left_top() - vec2(4.0, 5.0)), Grab);
 }
 
 #[test]
@@ -1039,4 +1042,104 @@ fn the_wheel_zooms_and_fingers_move() {
     assert!((closer - 1.16).abs() < 0.01, "{closer}");
     let (closer, _) = turn(&mut h, Unit::Line, By::Wheel, vec2(0.0, -40.0), none);
     assert!((closer - 0.64).abs() < 0.01, "{closer}");
+}
+
+/// Cards, and sheets for clicked paragraphs, as they are drawn. None may touch.
+fn boxes(h: &mut Harness<'_, App>) -> Vec<egui::Rect> {
+    let ctx = h.ctx.clone();
+    let app = h.state_mut();
+    let groups = app.groups();
+    let sheets = groups.iter().filter(|g| app.doc.is_clicked(g));
+    let mut all: Vec<egui::Rect> = sheets.map(|g| clack::review::lay(app, &ctx, g, 0).unwrap().rect).collect();
+    let cards = app.doc.nodes.keys().filter(|id| !app.doc.clicked.contains(id));
+    all.extend(cards.map(|id| app.canvas.card_rect(&app.doc, *id)));
+    for (i, a) in all.iter().enumerate() {
+        for b in &all[i + 1..] {
+            assert!(!a.shrink(0.5).intersects(b.shrink(0.5)), "{a:?} {b:?}");
+        }
+    }
+    all
+}
+
+#[test]
+fn one_width_for_cards_and_paragraphs() {
+    let mut d = fan();
+    // One right under the versions, which has to make way for them.
+    d.import(
+        "Right underneath. As close as can be. And a third line that goes on for longer than the rest.",
+        [324.0, 480.0],
+        6,
+    );
+    let (mut h, store) = with(d);
+    settle(&mut h);
+    h.get_by_label("Click paragraph 1").click();
+    settle(&mut h);
+    let same = |h: &mut Harness<'_, App>| {
+        let all = boxes(h);
+        let wide = all[0].width();
+        assert!(all.iter().all(|r| (r.width() - wide).abs() < 0.1), "{all:?}");
+        wide / h.state().canvas.zoom
+    };
+    let first = same(&mut h);
+    let was = h.state().doc.clone();
+    let set = |h: &mut Harness<'_, App>, ch: f32| {
+        h.state_mut().settings.ch = ch;
+        h.run_steps(3);
+        same(h)
+    };
+    let narrow = set(&mut h, 20.0);
+    shot(&mut h, "narrow");
+    let wide = set(&mut h, 80.0);
+    shot(&mut h, "wide");
+    // In step with the number, but for the margins.
+    assert!(((wide - 28.0) / (narrow - 28.0) - 4.0).abs() < 0.03, "{narrow} {wide}");
+    for ch in [33.0, 61.0, 27.0, 44.0] {
+        set(&mut h, ch);
+    }
+    // Back at the first width, everything is back where it was.
+    assert!((set(&mut h, 36.0) - first).abs() < 0.01);
+    assert_eq!(h.state().doc, was);
+    // Bigger text takes the width with it. What was hidden comes back in order.
+    h.state_mut().settings.font_size = 26.0;
+    h.run_steps(3);
+    assert!(same(&mut h) > first * 1.4);
+    set(&mut h, 22.0);
+    h.get_by_label("Show all").click();
+    settle(&mut h);
+    h.get_by_label("Clack paragraph 1").click();
+    settle(&mut h);
+    same(&mut h);
+    shot(&mut h, "narrow-clacked");
+    // A piece laid out at one width opens at another.
+    let laid = h.state().doc.clone();
+    drop(h);
+    store.save("a", &laid).unwrap();
+    store.save_settings(&Settings { ch: 70.0, ..Default::default() }).unwrap();
+    let mut h = open(&store);
+    settle(&mut h);
+    assert!(same(&mut h) > laid.width * 1.5);
+}
+
+#[test]
+fn panels_close_with_a_cross() {
+    let (mut h, _) = with(fan());
+    settle(&mut h);
+    for name in ["Look", "Shelf", "Keys", "Find"] {
+        h.get_all_by_label(name).next().unwrap().click();
+        settle(&mut h);
+        let label = format!("Close {name}");
+        let at = h.get_by_label(&label).rect().center();
+        h.event(Event::PointerMoved(at));
+        h.run_steps(40);
+        assert_eq!(h.output().platform_output.cursor_icon, egui::CursorIcon::PointingHand, "{name}");
+        shot(&mut h, &format!("close-{name}"));
+        click(&mut h, at);
+        settle(&mut h);
+        assert!(h.query_by_label(&label).is_none(), "{name}");
+    }
+    // Every other button has the hand too.
+    let tidy = h.get_by_label("Tidy").rect().center();
+    h.event(Event::PointerMoved(tidy));
+    h.run_steps(3);
+    assert_eq!(h.output().platform_output.cursor_icon, egui::CursorIcon::PointingHand);
 }

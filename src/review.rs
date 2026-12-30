@@ -3,7 +3,7 @@
 
 use crate::app::App;
 use crate::fonts;
-use crate::model::{CARD_W, Group, Id, Mark, Path};
+use crate::model::{Group, Id, Mark, Path};
 use crate::theme::{alpha, mix, paint_grain};
 use egui::text::{CCursor, LayoutJob, TextFormat};
 use egui::{
@@ -15,7 +15,10 @@ use std::ops::Range;
 use std::sync::Arc;
 
 /// Space between a sheet's edge and its text.
-const PAD: f32 = 24.0;
+/// The same as in a card, so that the same words fit on a line.
+const PAD: f32 = crate::canvas::PAD;
+/// The same for versions, which have a box around them.
+const BOXED: f32 = PAD + 6.0;
 
 #[derive(Default)]
 pub struct State {
@@ -72,24 +75,19 @@ impl Sheet {
     }
 }
 
-/// How wide a sheet is on the canvas, before zoom.
-pub fn width(app: &App) -> f32 {
-    app.settings.font_size * 30.0 + PAD * 2.0
-}
-
 /// Lays a paragraph out where its cards are: from the left edge of a single
 /// column, or in the middle of a wide spread of versions.
 pub fn lay(app: &App, ctx: &Context, g: &Group, number: usize) -> Option<Sheet> {
     let root = *g.paths.first()?.first()?;
     let z = app.canvas.zoom;
-    let size = app.settings.font_size * 1.06 * z;
-    let w = width(app);
+    let size = app.settings.font_size * z;
+    let w = app.doc.width;
     let (mut left, mut right, mut top) = (f32::INFINITY, f32::NEG_INFINITY, f32::INFINITY);
     for id in &g.nodes {
         let p = app.doc.nodes[id].pos;
-        (left, right, top) = (left.min(p[0]), right.max(p[0] + CARD_W), top.min(p[1]));
+        (left, right, top) = (left.min(p[0]), right.max(p[0] + w), top.min(p[1]));
     }
-    if right - left > w {
+    if right - left > w + 1.0 {
         left = (left + right - w) / 2.0;
     }
     let origin = app.canvas.to_screen([left, top]);
@@ -108,19 +106,20 @@ pub fn lay(app: &App, ctx: &Context, g: &Group, number: usize) -> Option<Sheet> 
     for id in g.paths.iter().flatten() {
         *uses.entry(*id).or_default() += 1;
     }
-    let indent = if choice { 36.0 } else { 0.0 };
-    let mut y = origin.y + if choice { 60.0 } else { PAD - 4.0 } * z;
+    // Versions sit in boxes of their own, a little way in.
+    let (side, indent) = if choice { (BOXED, 28.0) } else { (PAD, 0.0) };
+    let mut y = origin.y + if choice { 60.0 } else { PAD + 2.0 } * z;
     let mut blocks = Vec::new();
     for (v, path) in g.paths.iter().enumerate() {
-        let wrap = (w - PAD * 2.0 - indent) * z;
+        let wrap = (w - side * 2.0 - indent) * z;
         let (job, segs) = compose(app, path, size, wrap, |id| v > 0 && uses[&id] == g.paths.len());
         let galley = ctx.fonts_mut(|f| f.layout_job(job));
         let h = galley.size().y;
-        let at = pos2(origin.x + (PAD + indent) * z, y);
+        let at = pos2(origin.x + (side + indent) * z, y);
         blocks.push(Block { path: path.clone(), version: v + 1, segs, galley, choice, fixed: g.truncated, at });
         y += h + if choice { 34.0 * z } else { 0.0 };
     }
-    let bottom = y + if choice { -8.0 } else { PAD - 4.0 } * z;
+    let bottom = y + if choice { -8.0 } else { PAD + 2.0 } * z;
     let rect = Rect::from_min_max(origin, pos2(origin.x + w * z, bottom));
     Some(Sheet { root, nodes: g.nodes.clone(), rect, number, note, blocks })
 }
@@ -239,11 +238,12 @@ fn seg_rect(b: &Block, s: &Seg) -> Rect {
 
 fn block(app: &mut App, ui: &mut Ui, b: &Block, sheet: &Sheet, rects: &mut HashMap<Id, Rect>) {
     let (th, z) = (app.theme.clone(), app.canvas.zoom);
-    let (left, right) = (sheet.rect.left() + PAD * z, sheet.rect.right() - PAD * z);
+    let side = if b.choice { BOXED } else { PAD } * z;
+    let (left, right) = (sheet.rect.left() + side, sheet.rect.right() - side);
     let text = Rect::from_min_max(b.at, pos2(right, b.at.y + b.galley.size().y));
     let ticked = !app.doc.unticked.contains(&b.path);
     if b.choice {
-        let frame = Rect::from_x_y_ranges(left..=right, text.y_range()).expand2(vec2(12.0, 11.0) * z);
+        let frame = Rect::from_x_y_ranges(left..=right, text.y_range()).expand2(vec2(11.0, 11.0) * z);
         let fill = if ticked { mix(th.panel, th.accent, 0.05) } else { Color32::TRANSPARENT };
         let line = Stroke::new(1.0, alpha(th.outline, if ticked { 0.9 } else { 0.35 }));
         ui.painter().rect(frame, 7.0 * z, fill, line, StrokeKind::Middle);
