@@ -1251,3 +1251,72 @@ fn a_link_shows_beside_the_card_in_between() {
     assert!(!h.state().doc.links.contains(&(ids[0], ids[2])));
     assert_eq!(h.state().doc.links.len(), 4);
 }
+
+#[test]
+fn zooming_only_changes_the_size() {
+    let mut d = fan();
+    let long = "A much longer sentence, with enough words in it to run over several lines, some of which nearly \
+        fill the width, and one-unreasonably-long-word-that-has-to-break-somewhere-in-the-middle-of-itself, for luck.";
+    let ids = d.import(&format!("{long} {long}"), [0.0, 500.0], 6);
+    d.nodes.get_mut(&ids[0]).unwrap().highlight(20..90);
+    d.nodes.get_mut(&ids[1]).unwrap().mark = Mark::Cut;
+    let (mut h, _) = with(d);
+    settle(&mut h);
+    h.get_by_label("Click paragraph 1").click();
+    settle(&mut h);
+    let all = boxes(&mut h).len();
+    let shape = |h: &mut Harness<'_, App>| {
+        let z = h.state().canvas.zoom;
+        let sizes: Vec<egui::Vec2> = boxes(h).iter().map(|r| r.size() / z).collect();
+        let ctx = h.ctx.clone();
+        let app = h.state();
+        let lines: Vec<Vec<String>> = (app.doc.nodes.iter())
+            .map(|(id, n)| {
+                let job = app.text_job(*id, n);
+                let wrap = job.wrap.max_width * z;
+                let g = ctx.fonts_mut(|f| clack::layout::zoomed(f, job, z));
+                assert_eq!(g.job.text, n.text);
+                // Still inside the card, or as good as.
+                assert!(g.size().x < wrap + 4.0, "{z}: {} {wrap}", g.size().x);
+                // Every place in the text can still be pointed at.
+                for i in (0..n.text.chars().count()).step_by(7) {
+                    let r = g.pos_from_cursor(egui::text::CCursor::new(i));
+                    let near = g.cursor_from_pos(r.center().to_vec2() + vec2(0.5, 0.0)).index.0;
+                    assert!(near.abs_diff(i) <= 1, "{z}: {i} {near}");
+                }
+                g.rows.iter().map(|r| r.glyphs.iter().map(|g| g.chr).collect()).collect()
+            })
+            .collect();
+        (sizes, lines)
+    };
+    h.state_mut().canvas.zoom = 1.0;
+    h.run_steps(3);
+    let (sizes, lines) = shape(&mut h);
+    assert!(lines.iter().any(|l| l.len() > 5));
+    for i in 0..90 {
+        h.state_mut().canvas.zoom = 0.3 * 1.027f32.powi(i);
+        h.run_steps(2);
+        let now = shape(&mut h);
+        assert_eq!(now.1, lines);
+        assert_eq!(now.0.len(), all);
+        assert!(now.0.iter().zip(&sizes).all(|(a, b)| (*a - *b).length() < 0.05), "{:?} {sizes:?}", now.0);
+    }
+    for (z, name) in [(0.6, "zoom-out"), (1.0, "zoom-one"), (1.37, "zoom-in")] {
+        h.state_mut().canvas.zoom = z;
+        h.state_mut().canvas.pan = vec2(40.0, 60.0) - vec2(0.0, 480.0) * z;
+        h.run_steps(2);
+        shot(&mut h, name);
+    }
+    // An open card breaks in the same places too.
+    h.get_by_label("Clack paragraph 1").click();
+    settle(&mut h);
+    let at = h.state().canvas.card_rect(&h.state().doc, ids[0]).center();
+    click(&mut h, at);
+    h.run_steps(3);
+    assert!(h.state().canvas.is_editing());
+    shot(&mut h, "zoom-editing");
+    // Typing lands where the click was, on a line further down.
+    typed(&mut h, "XYZ");
+    let at = h.state().doc.nodes[&ids[0]].text.find("XYZ").unwrap();
+    assert!((60..160).contains(&at), "{at}");
+}

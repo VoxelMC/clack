@@ -546,16 +546,16 @@ impl App {
         }
     }
 
-    /// Text with its highlights and mark drawn in.
-    pub fn text_job(&self, id: Id, n: &Node, size: f32, wrap: f32) -> LayoutJob {
+    /// Text with its highlights and mark drawn in, before any zoom.
+    pub fn text_job(&self, id: Id, n: &Node) -> LayoutJob {
         let mut job = LayoutJob::default();
-        job.wrap.max_width = wrap;
-        self.append_text(&mut job, id, n, size, Color32::TRANSPARENT, false);
+        job.wrap.max_width = self.doc.width - 2.0 * canvas::PAD;
+        self.append_text(&mut job, id, n, Color32::TRANSPARENT, false);
         job
     }
 
-    pub fn append_text(&self, job: &mut LayoutJob, id: Id, n: &Node, size: f32, background: Color32, quiet: bool) {
-        let t = &self.theme;
+    pub fn append_text(&self, job: &mut LayoutJob, id: Id, n: &Node, background: Color32, quiet: bool) {
+        let (t, size) = (&self.theme, self.settings.font_size);
         let base = TextFormat {
             font_id: fonts::text(size),
             line_height: Some((size * 1.48).round()),

@@ -3,6 +3,7 @@ pub mod audio;
 pub mod canvas;
 pub mod crash;
 pub mod fonts;
+pub mod layout;
 pub mod model;
 pub mod review;
 pub mod store;

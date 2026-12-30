@@ -80,7 +80,6 @@ impl Sheet {
 pub fn lay(app: &App, ctx: &Context, g: &Group, number: usize) -> Option<Sheet> {
     let root = *g.paths.first()?.first()?;
     let z = app.canvas.zoom;
-    let size = app.settings.font_size * z;
     let w = app.doc.width;
     let (mut left, mut right, mut top) = (f32::INFINITY, f32::NEG_INFINITY, f32::INFINITY);
     for id in &g.nodes {
@@ -111,9 +110,9 @@ pub fn lay(app: &App, ctx: &Context, g: &Group, number: usize) -> Option<Sheet> 
     let mut y = origin.y + if choice { 60.0 } else { PAD + 2.0 } * z;
     let mut blocks = Vec::new();
     for (v, path) in g.paths.iter().enumerate() {
-        let wrap = (w - side * 2.0 - indent) * z;
-        let (job, segs) = compose(app, path, size, wrap, |id| v > 0 && uses[&id] == g.paths.len());
-        let galley = ctx.fonts_mut(|f| f.layout_job(job));
+        let wrap = w - side * 2.0 - indent;
+        let (job, segs) = compose(app, path, wrap, |id| v > 0 && uses[&id] == g.paths.len());
+        let galley = ctx.fonts_mut(|f| crate::layout::zoomed(f, job, z));
         let h = galley.size().y;
         let at = pos2(origin.x + (side + indent) * z, y);
         blocks.push(Block { path: path.clone(), version: v + 1, segs, galley, choice, fixed: g.truncated, at });
@@ -182,8 +181,8 @@ fn sheet(app: &mut App, ui: &mut Ui, s: &Sheet, rects: &mut HashMap<Id, Rect>) {
     }
 }
 
-fn compose(app: &App, path: &Path, size: f32, wrap: f32, shared: impl Fn(Id) -> bool) -> (LayoutJob, Vec<Seg>) {
-    let th = &app.theme;
+fn compose(app: &App, path: &Path, wrap: f32, shared: impl Fn(Id) -> bool) -> (LayoutJob, Vec<Seg>) {
+    let (th, size) = (&app.theme, app.settings.font_size);
     let mut job = LayoutJob::default();
     job.wrap.max_width = wrap;
     let mut segs: Vec<Seg> = Vec::new();
@@ -216,7 +215,7 @@ fn compose(app: &App, path: &Path, size: f32, wrap: f32, shared: impl Fn(Id) -> 
         }
         let chosen = app.review.selected.as_ref().is_some_and(|s| s.0 == *path && s.1 == segs.len());
         let back = if chosen { alpha(th.accent, 0.24) } else { Color32::TRANSPARENT };
-        app.append_text(&mut job, id, &node, size, back, shared(id));
+        app.append_text(&mut job, id, &node, back, shared(id));
         segs.push(Seg { id, chars: n..n + len });
         n += len;
     }

@@ -3,6 +3,7 @@
 use crate::app::{App, alive};
 use crate::audio::Sound;
 use crate::fonts;
+use crate::layout;
 use crate::model::{Doc, GAP_X, Id, Mark, Slab, restack, split_sentences};
 use crate::review::{self, Sheet};
 use crate::theme::{CARD_HUES, alpha, mix, paint_grain};
@@ -583,15 +584,14 @@ fn dots(app: &App, ui: &Ui) {
 
 fn galley(app: &App, ui: &Ui, id: Id) -> Arc<egui::Galley> {
     let z = app.canvas.zoom;
-    let job = app.text_job(id, &app.doc.nodes[&id], app.settings.font_size * z, (app.doc.width - 2.0 * PAD) * z);
-    ui.painter().layout_job(job)
+    let job = app.text_job(id, &app.doc.nodes[&id]);
+    ui.fonts_mut(|f| layout::zoomed(f, job, z))
 }
 
 fn measure(app: &mut App, ui: &Ui) {
-    let z = app.canvas.zoom;
-    let line = (app.settings.font_size * z * 1.48).round();
-    let heights =
-        app.doc.nodes.keys().map(|&id| (id, galley(app, ui, id).size().y.max(line) / z + 2.0 * PAD)).collect();
+    let line = (app.settings.font_size * 1.48).round();
+    let tall = |id: &Id, n| ui.fonts_mut(|f| layout::height(f, app.text_job(*id, n))).max(line) + 2.0 * PAD;
+    let heights = app.doc.nodes.iter().map(|(id, n)| (*id, tall(id, n))).collect();
     app.canvas.heights = heights;
     app.canvas.measured = app.doc.width;
 }
@@ -1498,12 +1498,13 @@ fn editor(app: &mut App, ui: &mut Ui, id: Id, at: Rect) {
         egui::TextEdit::store_state(ui.ctx(), eid, s);
         ui.memory_mut(|m| m.request_focus(eid));
     }
-    let size = app.settings.font_size * app.canvas.zoom;
+    let z = app.canvas.zoom;
+    let size = app.settings.font_size * z;
     let shared: &App = app;
-    let mut layouter = |ui: &Ui, buf: &dyn egui::TextBuffer, wrap: f32| {
+    let mut layouter = |ui: &Ui, buf: &dyn egui::TextBuffer, _: f32| {
         let mut n = before.clone();
         n.set_text(buf.as_str().into());
-        ui.fonts_mut(|f| f.layout_job(shared.text_job(id, &n, size, wrap)))
+        ui.fonts_mut(|f| layout::zoomed(f, shared.text_job(id, &n), z))
     };
     let hint = egui::RichText::new("Say it however it comes out").font(fonts::italic(size)).color(shared.theme.muted);
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(at));
