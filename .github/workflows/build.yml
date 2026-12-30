@@ -8,7 +8,8 @@ permissions:
   contents: read
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  # On main this could cut a release short.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   mac:
@@ -23,6 +24,8 @@ jobs:
           key: mac-${{ hashFiles('Cargo.lock') }}
       - run: cargo test --lib --test crash --locked
       - run: ./packaging/mac.sh
+        env:
+          CLACK_UPDATES: 1
       - name: Sign it
         run: ./packaging/sign.sh
         env:
@@ -48,6 +51,11 @@ jobs:
           if-no-files-found: error
       - uses: actions/upload-artifact@v4
         with:
+          name: Clack-mac-update
+          path: dist/Clack-mac.zip
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
           name: mac-screenshot
           path: dist/screen.png
           retention-days: 7
@@ -64,6 +72,8 @@ jobs:
           key: windows-${{ hashFiles('Cargo.lock') }}
       - run: cargo test --lib --test crash --locked
       - run: cargo build --release --locked
+        env:
+          CLACK_UPDATES: 1
       - uses: actions/upload-artifact@v4
         with:
           name: Clack-windows
@@ -86,6 +96,8 @@ jobs:
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --locked
       - run: cargo build --release --locked
+        env:
+          CLACK_UPDATES: 1
       - name: Start it
         run: |
           status=0
@@ -96,3 +108,46 @@ jobs:
           name: Clack-linux
           path: target/release/clack
           if-no-files-found: error
+
+  # Merging a new version number in Cargo.toml puts that version out. Copies of
+  # Clack find it through latest.json.
+  release:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [mac, windows, linux]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: See whether this version is new
+        id: version
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if gh release view "v$version" > /dev/null 2>&1; then
+            echo "$version is already out"
+          else
+            echo "new=true" >> "$GITHUB_OUTPUT"
+          fi
+      - if: steps.version.outputs.new
+        uses: actions/download-artifact@v4
+        with:
+          path: got
+      - name: Put it out
+        if: steps.version.outputs.new
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          mkdir out
+          mv got/Clack-mac/Clack.dmg got/Clack-mac-update/Clack-mac.zip out/
+          mv got/Clack-windows/clack.exe out/Clack-windows.exe
+          mv got/Clack-linux/clack out/Clack-linux
+          cd out
+          sha256sum Clack-mac.zip Clack-windows.exe Clack-linux |
+            jq -Rn --arg version "$VERSION" \
+              '{$version, sha256: [inputs | split("  ") | {(.[1]): .[0]}] | add}' > latest.json
+          cat latest.json
+          # Stays a draft until every file is up.
+          gh release create "v$VERSION" --target "$GITHUB_SHA" --title "Clack $VERSION" --generate-notes ./*

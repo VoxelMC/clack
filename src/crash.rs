@@ -108,6 +108,11 @@ fn utc(secs: u64, colon: char) -> String {
 /// Shows a folder in Finder, Explorer or the file manager.
 pub fn open_folder(folder: &Path) -> io::Result<()> {
     fs::create_dir_all(folder)?;
+    open(folder.as_os_str())
+}
+
+/// Opens a folder or a web page with whatever the system uses for it.
+pub fn open(what: &std::ffi::OsStr) -> io::Result<()> {
     let program = if cfg!(target_os = "macos") {
         "open"
     } else if cfg!(windows) {
@@ -115,7 +120,7 @@ pub fn open_folder(folder: &Path) -> io::Result<()> {
     } else {
         "xdg-open"
     };
-    let mut child = std::process::Command::new(program).arg(folder).spawn()?;
+    let mut child = std::process::Command::new(program).arg(what).spawn()?;
     std::thread::spawn(move || child.wait());
     Ok(())
 }

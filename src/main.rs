@@ -1,6 +1,6 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
-use clack::{app::App, audio::Audio, crash, store::Store};
+use clack::{app::App, audio::Audio, crash, store::Store, update};
 
 fn main() -> eframe::Result {
     let store = Store::user();
@@ -30,6 +30,9 @@ fn main() -> eframe::Result {
     );
     if let Err(e) = &result {
         crash::report(&format!("The window failed: {e}"));
+    }
+    if let Err(e) = update::start_next() {
+        crash::report(&format!("The new version didn't start: {e}"));
     }
     result
 }

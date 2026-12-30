@@ -8,6 +8,7 @@ use crate::menu::Do;
 use crate::model::{Doc, Group, Id, Mark, Node};
 use crate::store::{SIZES, Settings, Store, Sync};
 use crate::theme::{self, Theme, alpha};
+use crate::update::{self, Status, Updates};
 use crate::{canvas, review};
 use egui::text::{LayoutJob, TextFormat};
 use egui::{
@@ -58,6 +59,7 @@ pub struct App {
     /// Say so once the file is saved.
     tell: bool,
     toast: Option<Toast>,
+    pub updates: Updates,
     show_shelf: bool,
     show_look: bool,
     show_help: bool,
@@ -90,7 +92,25 @@ struct Flight {
 struct Toast {
     text: String,
     until: f64,
-    undo: bool,
+    offer: Option<Offer>,
+}
+
+/// The button on a message.
+#[derive(Clone, Copy, PartialEq)]
+enum Offer {
+    Undo,
+    Restart,
+    Download,
+}
+
+impl Offer {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Undo => "Undo",
+            Self::Restart => "Restart now",
+            Self::Download => "Download",
+        }
+    }
 }
 
 /// Writes files on another thread, in order, so saving never drops a frame.
@@ -221,6 +241,7 @@ impl App {
             dirty_at: None,
             settings_dirty: false,
             toast: None,
+            updates: Updates::default(),
             show_shelf: false,
             show_look: false,
             show_help: false,
@@ -284,7 +305,7 @@ impl App {
 
     pub fn say(&mut self, ctx: &Context, text: impl Into<String>, undo: bool) {
         let until = ctx.input(|i| i.time) + if undo { 8.0 } else { 3.5 };
-        self.toast = Some(Toast { text: text.into(), until, undo });
+        self.toast = Some(Toast { text: text.into(), until, offer: undo.then_some(Offer::Undo) });
     }
 
     pub fn step_history(&mut self, back: bool) {
@@ -949,6 +970,7 @@ impl App {
                 Do::Shelf => self.show_shelf ^= true,
                 Do::Keys => self.show_help ^= true,
                 Do::Crashes => self.show_crashes(ctx),
+                Do::Update => self.look_for_update(ctx),
             }
         }
     }
@@ -959,6 +981,54 @@ impl App {
         let path = ask();
         self.menu.1.try_iter().for_each(drop);
         path
+    }
+
+    fn updates(&mut self, ctx: &Context) {
+        if let Some(status) = self.updates.poll(ctx, self.settings.updates) {
+            note(match &status {
+                Status::Newest => "Update: none".into(),
+                Status::Ready(v, _) => format!("Update: {v} is in place"),
+                Status::ByHand(v) => format!("Update: {v} is out, but can't go here"),
+                Status::Failed(_) => "Update: failed".to_string(),
+            });
+            self.say_update(ctx, &status);
+        }
+    }
+
+    fn say_update(&mut self, ctx: &Context, status: &Status) {
+        let (text, offer) = match status {
+            Status::Newest => (format!("Clack {} is the newest there is", env!("CARGO_PKG_VERSION")), None),
+            Status::Ready(v, _) => (format!("Clack {v} is ready for next time"), Some(Offer::Restart)),
+            Status::ByHand(v) => (format!("Clack {v} is out"), Some(Offer::Download)),
+            Status::Failed(e) => (format!("Couldn't look for a newer Clack: {e}"), None),
+        };
+        let until = ctx.input(|i| i.time) + if offer.is_some() { 12.0 } else { 5.0 };
+        self.toast = Some(Toast { text, until, offer });
+    }
+
+    fn look_for_update(&mut self, ctx: &Context) {
+        if let Some(found) = self.updates.found.clone() {
+            return self.say_update(ctx, &found);
+        }
+        let text = self.updates.ask(ctx);
+        self.say(ctx, text, false);
+    }
+
+    fn take_offer(&mut self, ctx: &Context, offer: Offer) {
+        match offer {
+            Offer::Undo => self.step_history(true),
+            Offer::Restart => {
+                if let Some(Status::Ready(_, app)) = &self.updates.found {
+                    update::restart_as(app.clone());
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+            Offer::Download => {
+                if let Err(e) = crash::open(update::page().as_ref()) {
+                    self.say(ctx, format!("Couldn't open {}: {e}", update::page()), false);
+                }
+            }
+        }
     }
 
     fn show_crashes(&mut self, ctx: &Context) {
@@ -1187,6 +1257,19 @@ impl App {
             ui.close();
         }
         ui.separator();
+        let update = match &self.updates.found {
+            Some(Status::Ready(v, _)) => format!("Restart to get Clack {v}"),
+            Some(Status::ByHand(v)) => format!("Download Clack {v}"),
+            _ => "Check for updates".into(),
+        };
+        if ui.button(update).on_hover_text(concat!("This is Clack ", env!("CARGO_PKG_VERSION"))).clicked() {
+            ui.close();
+            match &self.updates.found {
+                Some(Status::Ready(..)) => self.take_offer(&ctx, Offer::Restart),
+                Some(Status::ByHand(_)) => self.take_offer(&ctx, Offer::Download),
+                _ => self.look_for_update(&ctx),
+            }
+        }
         if ui.button("Show crash files").on_hover_text("Saved here if Clack ever closes by itself").clicked() {
             self.show_crashes(&ctx);
             ui.close();
@@ -1336,7 +1419,7 @@ impl App {
             let mut pick = None;
             egui::ScrollArea::vertical()
                 .id_salt("fonts")
-                .max_height((tall - 712.0).clamp(56.0, 120.0))
+                .max_height((tall - 738.0).clamp(56.0, 120.0))
                 .auto_shrink([false, true])
                 .show_rows(ui, 24.0, names.len(), |ui, rows| {
                     for n in &names[rows] {
@@ -1391,6 +1474,10 @@ impl App {
             });
             changed |= ui.checkbox(&mut s.justify, "Justify paragraphs").changed();
             changed |= ui.checkbox(&mut s.motion, "Animate click, clack and tidy").changed();
+            changed |= ui
+                .checkbox(&mut s.updates, "Keep Clack up to date")
+                .on_hover_text("Fetches new versions from GitHub. Nothing you write is ever sent.")
+                .changed();
             self.settings_dirty |= changed;
         });
         self.show_look = open;
@@ -1517,8 +1604,8 @@ impl App {
             return;
         };
         ctx.request_repaint_after(Duration::from_secs_f64(t.until - now));
-        let (text, undo) = (t.text.clone(), t.undo);
-        let mut take_back = false;
+        let (text, offer) = (t.text.clone(), t.offer);
+        let mut taken = None;
         egui::Area::new(egui::Id::unique("toast"))
             .order(egui::Order::Foreground)
             .anchor(Align2::CENTER_BOTTOM, [0.0, -72.0])
@@ -1526,13 +1613,13 @@ impl App {
                 egui::Frame::popup(ui.style()).show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.label(text);
-                        take_back = undo && ui.button("Undo").clicked();
+                        taken = offer.filter(|o| ui.button(o.name()).clicked());
                     });
                 });
             });
-        if take_back {
-            self.step_history(true);
+        if let Some(offer) = taken {
             self.toast = None;
+            self.take_offer(ctx, offer);
         }
     }
 }
@@ -1620,6 +1707,7 @@ impl eframe::App for App {
         if self.show_help {
             self.help_window(&ctx);
         }
+        self.updates(&ctx);
         self.toast(&ctx);
         self.autosave(&ctx);
     }

@@ -1,5 +1,6 @@
 #!/bin/sh
-# Signs the app that packaging/mac.sh built, and makes dist/Clack.dmg.
+# Signs the app that packaging/mac.sh built, and makes dist/Clack.dmg and
+# dist/Clack-mac.zip.
 #
 # With a Developer ID Application certificate, from MAC_CERT_P12 (base64) and
 # MAC_CERT_PASSWORD or already in this Mac's keychain, it is signed with that.
@@ -49,6 +50,8 @@ else
   codesign --force --sign - "$app"
 fi
 codesign --verify --strict "$app"
+# What a Clack that updates itself fetches.
+ditto -c -k --keepParent "$app" dist/Clack-mac.zip
 
 ln -sfn /Applications dist/image/Applications
 hdiutil create -volname Clack -srcfolder dist/image -format UDZO -ov "$dmg"

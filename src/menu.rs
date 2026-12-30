@@ -23,6 +23,8 @@ pub enum Do {
     Shelf,
     Keys,
     Crashes,
+    /// Look for a newer Clack.
+    Update,
 }
 
 pub enum Item {
@@ -44,6 +46,7 @@ impl Item {
     }
 }
 
+pub const UPDATE: Item = Item::Do("Check for Updates…", Do::Update);
 pub const LOOK: Item = Item::Do("Look…", Do::Press(CMD, Key::Comma));
 
 pub const BAR: [(&str, &[Item]); 5] = [
@@ -134,7 +137,9 @@ pub fn install(ctx: &egui::Context, send: std::sync::mpsc::Sender<Do>) -> muda::
         version: Some(env!("CARGO_PKG_VERSION").into()),
         ..Default::default()
     };
-    app.append_items(&[&Mac::about(None, Some(about)), &Mac::separator()])?;
+    app.append(&Mac::about(None, Some(about)))?;
+    add(&app, &UPDATE)?;
+    app.append(&Mac::separator())?;
     add(&app, &LOOK)?;
     app.append_items(&[
         &Mac::separator(),

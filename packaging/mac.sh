@@ -13,6 +13,9 @@ mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" dist/Clack.iconset
 lipo -create -output "$app/Contents/MacOS/clack" \
   target/aarch64-apple-darwin/release/clack target/x86_64-apple-darwin/release/clack
 cp packaging/Info.plist "$app/Contents/"
+version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+plutil -replace CFBundleShortVersionString -string "$version" "$app/Contents/Info.plist"
+plutil -replace CFBundleVersion -string "$version" "$app/Contents/Info.plist"
 for s in 16 32 128 256 512; do
   sips -z $s $s assets/icon.png --out "dist/Clack.iconset/icon_${s}x${s}.png" >/dev/null
   sips -z $((s * 2)) $((s * 2)) assets/icon.png --out "dist/Clack.iconset/icon_${s}x${s}@2x.png" >/dev/null

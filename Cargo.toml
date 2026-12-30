@@ -13,6 +13,7 @@ rodio = { version = "0.23", default-features = false, features = ["playback"] }
 fontdb = "0.24"
 rfd = "0.18"
 directories = "6"
+sha2 = "0.10"
 
 [dev-dependencies]
 egui_kittest = { version = "0.38", features = ["wgpu", "eframe", "snapshot"] }
