@@ -245,6 +245,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         let color = app.groups().len() as u8 % HUES;
         let id = app.doc.add("", [at[0] - 20.0, at[1] - 24.0], color);
         app.canvas.edit(&mut app.doc, id, None);
+        app.play(Sound::Add);
     } else if bg.clicked() {
         app.canvas.stop_editing(&mut app.doc);
         app.canvas.selected.clear();
@@ -1127,6 +1128,7 @@ fn whole(app: &mut App, ctx: &Context, root: Id, what: Para) {
                 new = doc.duplicate(g, wide + GAP_X * 1.6);
                 new.clone()
             });
+            app.play(Sound::Add);
             if let Some(&id) = new.first() {
                 if app.doc.clicked.contains(&id) {
                     app.canvas.pick_sheet(id);
@@ -1181,6 +1183,7 @@ fn whole(app: &mut App, ctx: &Context, root: Id, what: Para) {
         Para::Remove => {
             app.checkpoint();
             app.doc.remove_group(g);
+            app.play(Sound::Remove);
             app.canvas.forget_missing(&app.doc);
             app.review.selected = None;
             app.say(ctx, format!("Moved ¶ {} to the shelf", i + 1), true);
@@ -1423,6 +1426,7 @@ fn perform(app: &mut App, ui: &Ui, act: Act, target: Option<Id>) {
                 let id = app.doc.add("", [left, w[1]], color);
                 app.doc.link(from, id);
                 app.canvas.edit(&mut app.doc, id, None);
+                app.play(Sound::Add);
             }
         }
         Act::Next(id) => {
@@ -1438,11 +1442,13 @@ fn perform(app: &mut App, ui: &Ui, act: Act, target: Option<Id>) {
                 None => app.doc.insert_after(id, "", app.canvas.height(id)),
             };
             app.canvas.edit(&mut app.doc, new, None);
+            app.play(Sound::Add);
         }
         Act::Variant(id) => {
             app.checkpoint();
             let v = app.doc.add_variant(id, HUES);
             app.canvas.edit(&mut app.doc, v, None);
+            app.play(Sound::Add);
         }
         Act::Color(id, c) => {
             app.checkpoint();
@@ -1470,6 +1476,7 @@ fn perform(app: &mut App, ui: &Ui, act: Act, target: Option<Id>) {
                 app.doc.remove(id, true);
                 app.say(ui.ctx(), if empty { "Removed" } else { "Moved to the shelf" }, true);
             }
+            app.play(Sound::Remove);
         }
         Act::Refuse => {
             app.canvas.linking = None;
@@ -1518,7 +1525,8 @@ fn editor(app: &mut App, ui: &mut Ui, id: Id, at: Rect) {
         .desired_width(at.width())
         .desired_rows(1)
         .return_key(None)
-        .lock_focus(true)
+        // Escape too, or the card would lose the keyboard and yet stay open.
+        .event_filter(egui::EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: true })
         .hint_text(hint)
         .layouter(&mut layouter)
         .show(&mut child);
@@ -1552,6 +1560,7 @@ fn editing_keys(app: &mut App, ui: &Ui) {
             app.checkpoint();
             let v = app.doc.add_variant(id, HUES);
             app.canvas.edit(&mut app.doc, v, None);
+            app.play(Sound::Add);
         }
     } else if hit(Modifiers::NONE, Key::Enter) {
         app.checkpoint();
@@ -1561,6 +1570,7 @@ fn editing_keys(app: &mut App, ui: &Ui) {
             let at = cursor(ui, id).map_or(len, |c| c.end);
             let new = if at == 0 { app.doc.insert_after(id, "", h) } else { app.doc.split(id, at, h) };
             app.canvas.edit(&mut app.doc, new, Some(0));
+            app.play(Sound::Add);
         }
     } else if hit(Modifiers::SHIFT, Key::Tab) {
         if let Some(&p) = app.doc.parents(id).first() {
@@ -1577,6 +1587,7 @@ fn editing_keys(app: &mut App, ui: &Ui) {
     } else if text.is_empty() && hit(Modifiers::NONE, Key::Backspace) {
         let parent = app.doc.parents(id).first().copied();
         app.canvas.discard(&mut app.doc, id);
+        app.play(Sound::Remove);
         if let Some(p) = parent {
             app.canvas.edit(&mut app.doc, p, None);
         }
@@ -1598,6 +1609,9 @@ fn editing_keys(app: &mut App, ui: &Ui) {
                 last = app.doc.insert_after(last, s, 90.0);
             }
             app.canvas.edit(&mut app.doc, last, None);
+            if last != id {
+                app.play(Sound::Add);
+            }
         }
         app.touch();
     }
@@ -1616,6 +1630,7 @@ fn new_paragraph(app: &mut App, ctx: &Context, id: Id) {
     let x = beside(app, ctx)[0];
     let new = app.doc.add("", [x, top], (old.color + 1) % HUES);
     app.canvas.edit(&mut app.doc, new, None);
+    app.play(Sound::Add);
 }
 
 fn take_paste(ui: &Ui, want: impl Fn(&str) -> bool) -> Option<String> {
@@ -1646,7 +1661,7 @@ fn paste(app: &mut App, ui: &Ui, text: &str, at: [f32; 2]) {
         y += h + crate::model::GAP_Y;
     }
     app.canvas.fit = ids.len() > 1;
-    app.play(Sound::Tick);
+    app.play(Sound::Add);
     app.touch();
 }
 
@@ -1693,6 +1708,7 @@ fn canvas_keys(app: &mut App, ui: &Ui) {
             for id in std::mem::take(&mut app.canvas.selected) {
                 app.doc.remove(id, true);
             }
+            app.play(Sound::Remove);
             if n > 1 {
                 app.say(ui.ctx(), format!("{n} sentences moved to the shelf"), true);
             }

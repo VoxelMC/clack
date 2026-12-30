@@ -1,6 +1,7 @@
 //! Drives the real window contents with real key and mouse events.
 
 use clack::app::App;
+use clack::audio::{Audio, Sound};
 use clack::model::{Doc, Mark};
 use clack::store::{Settings, Store};
 use egui::{Event, Key, Modifiers, PointerButton, Pos2, pos2, vec2};
@@ -16,13 +17,17 @@ fn folder() -> PathBuf {
 }
 
 fn open(store: &Store) -> Harness<'static, App> {
+    open_with(store, None)
+}
+
+fn open_with(store: &Store, audio: Option<Audio>) -> Harness<'static, App> {
     let store = store.clone();
     let mut h = Harness::builder()
         .with_size(vec2(1240.0, 800.0))
         .with_pixels_per_point(1.5)
         .with_max_steps(400)
         .with_step_dt(1.0 / 60.0)
-        .build_eframe(move |cc| App::new(&cc.egui_ctx, store, None));
+        .build_eframe(move |cc| App::new(&cc.egui_ctx, store, audio));
     h.run_steps(5);
     h
 }
@@ -1319,4 +1324,35 @@ fn zooming_only_changes_the_size() {
     typed(&mut h, "XYZ");
     let at = h.state().doc.nodes[&ids[0]].text.find("XYZ").unwrap();
     assert!((60..160).contains(&at), "{at}");
+}
+
+#[test]
+fn cards_sound_when_made_and_removed() {
+    let store = Store::at(folder());
+    store.save("a", &Doc::new("Blank")).unwrap();
+    let (audio, heard) = Audio::silent();
+    let mut h = open_with(&store, Some(audio));
+    let heard = || heard.try_iter().map(|(s, _)| s).collect::<Vec<_>>();
+    click(&mut h, pos2(400.0, 300.0));
+    click(&mut h, pos2(400.0, 300.0));
+    assert_eq!(heard(), [Sound::Add]);
+    typed(&mut h, "First thought.");
+    assert_eq!(heard(), []);
+    key(&mut h, Modifiers::NONE, Key::Enter);
+    assert_eq!(heard(), [Sound::Add]);
+    // Backspace in the empty card takes it away.
+    key(&mut h, Modifiers::NONE, Key::Backspace);
+    assert_eq!(heard(), [Sound::Remove]);
+    // An empty card left behind goes without a fuss.
+    key(&mut h, Modifiers::SHIFT, Key::Enter);
+    assert_eq!(heard(), [Sound::Add]);
+    key(&mut h, Modifiers::NONE, Key::Escape);
+    assert_eq!((heard(), h.state().doc.nodes.len()), (vec![], 1));
+    // Several at once make one sound.
+    h.event(Event::Paste("One here. Two here. Three here.".into()));
+    h.run_steps(3);
+    assert_eq!((heard(), h.state().doc.nodes.len()), (vec![Sound::Add], 4));
+    key(&mut h, Modifiers::COMMAND, Key::A);
+    key(&mut h, Modifiers::NONE, Key::Delete);
+    assert_eq!((heard(), h.state().doc.nodes.len()), (vec![Sound::Remove], 0));
 }

@@ -1356,10 +1356,16 @@ impl App {
             ui.horizontal(|ui| {
                 if ui.button("Put all back").clicked() {
                     self.checkpoint();
+                    if !self.doc.shelf.is_empty() {
+                        self.play(Sound::Add);
+                    }
                     while self.doc.unshelve(0).is_some() {}
                 }
                 if ui.button("Empty shelf").clicked() {
                     self.checkpoint();
+                    if !self.doc.shelf.is_empty() {
+                        self.play(Sound::Remove);
+                    }
                     self.doc.shelf.clear();
                     self.say(ctx, "Shelf emptied", true);
                 }
@@ -1367,6 +1373,7 @@ impl App {
             if let Some(id) = whole {
                 self.checkpoint();
                 self.doc.unshelve_with(id);
+                self.play(Sound::Add);
                 if !self.doc.clicked.contains(&id) {
                     self.canvas.select(id);
                 }
@@ -1375,6 +1382,7 @@ impl App {
                 self.checkpoint();
                 if let Some(id) = self.doc.unshelve(i) {
                     self.canvas.select(id);
+                    self.play(Sound::Add);
                 }
             }
         });

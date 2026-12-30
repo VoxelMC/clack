@@ -14,6 +14,10 @@ pub enum Sound {
     Tick,
     /// Tidying: a few sheets filed away, then tapped level.
     File,
+    /// A card set down.
+    Add,
+    /// A card slid away.
+    Remove,
 }
 
 const RATE: u32 = 48_000;
@@ -42,6 +46,12 @@ impl Audio {
             }
         });
         Self { send }
+    }
+
+    /// Hands over what would be played, with its volume, and stays silent.
+    pub fn silent() -> (Self, mpsc::Receiver<(Sound, f32)>) {
+        let (send, recv) = mpsc::channel();
+        (Self { send }, recv)
     }
 
     pub fn play(&self, sound: Sound, volume: f32) {
@@ -116,6 +126,8 @@ pub fn samples(sound: Sound) -> Vec<f32> {
         Sound::Clack => 0.17,
         Sound::Tick => 0.04,
         Sound::File => 0.42,
+        Sound::Add => 0.07,
+        Sound::Remove => 0.19,
     };
     let mut out = vec![0.0; (secs * RATE as f32) as usize];
     match sound {
@@ -148,6 +160,16 @@ pub fn samples(sound: Sound) -> Vec<f32> {
             knock(&mut out, 0.29, 0.13, &[(210.0, 0.4, 0.014), (390.0, 0.2, 0.008)], 1.0, 0.008);
             knock(&mut out, 0.345, 0.07, &[(240.0, 0.4, 0.011), (430.0, 0.2, 0.007)], 1.0, 0.006);
         }
+        // Heard after nearly every sentence, so barely there: a card put down
+        // on a desk.
+        Sound::Add => {
+            knock(&mut out, 0.0, 0.15, &[(620.0, 0.6, 0.010), (1130.0, 0.25, 0.006)], 0.8, 0.004);
+        }
+        // One sheet drawn off, falling in pitch, with a faint landing.
+        Sound::Remove => {
+            swish(&mut out, 0.0, 0.15, 0.7, (3900.0, 1700.0), 0x1B87_3593);
+            knock(&mut out, 0.115, 0.08, &[(260.0, 0.5, 0.013), (450.0, 0.2, 0.008)], 0.9, 0.007);
+        }
     }
     let n = out.len();
     for (i, s) in out.iter_mut().enumerate() {
@@ -168,7 +190,7 @@ mod tests {
             let loud = &s[..s.len() / 3];
             loud.windows(2).filter(|w| w[0] * w[1] < 0.0).count() as f32 / loud.len() as f32
         };
-        for s in [Sound::Click, Sound::Clack, Sound::Tick, Sound::File] {
+        for s in [Sound::Click, Sound::Clack, Sound::Tick, Sound::File, Sound::Add, Sound::Remove] {
             let x = samples(s);
             let peak = x.iter().fold(0.0f32, |a, b| a.max(b.abs()));
             assert!((0.05..1.0).contains(&peak), "{s:?} {peak}");
@@ -178,6 +200,10 @@ mod tests {
         let loud = |s: &[f32]| s.iter().fold(0.0f32, |a, b| a.max(b.abs()));
         let file = samples(Sound::File);
         assert!(loud(&file) < 0.5 * loud(&samples(Sound::Clack)));
+        // These come often, so they stay in the background too.
+        for s in [Sound::Add, Sound::Remove] {
+            assert!(loud(&samples(s)) < 0.5 * loud(&samples(Sound::Clack)), "{s:?}");
+        }
         assert!(loud(&file[RATE as usize / 4..]) > 0.03);
         assert!(pitch(&samples(Sound::Click)) > 1.3 * pitch(&samples(Sound::Clack)));
     }
