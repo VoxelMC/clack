@@ -657,7 +657,7 @@ fn bars(app: &mut App, ui: &mut Ui, sheets: &[Sheet]) {
         let resp = ui.interact(bar, ui.scope_id().with(("para", root)), Sense::click_and_drag());
         resp.context_menu(|ui| paragraph_menu(app, ui, root));
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, full.clone()));
-        let resp = resp.on_hover_cursor(CursorIcon::Grab);
+        hand(ui, &resp);
         if resp.drag_started_by(PointerButton::Primary) {
             app.checkpoint();
         }
@@ -955,6 +955,16 @@ fn whole(app: &mut App, ctx: &Context, root: Id, what: Para) {
     app.touch();
 }
 
+/// An open hand over something that can be moved, closed once it is held.
+pub fn hand(ui: &Ui, resp: &egui::Response) {
+    let held = resp.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_down());
+    if held || resp.dragged_by(PointerButton::Primary) {
+        ui.set_cursor_icon(CursorIcon::Grabbing);
+    } else if resp.hovered() {
+        ui.set_cursor_icon(CursorIcon::Grab);
+    }
+}
+
 pub fn shift(app: &mut App, ids: &BTreeSet<Id>, by: Vec2) {
     let by = by / app.canvas.zoom;
     for id in ids {
@@ -1000,6 +1010,7 @@ fn cards(app: &mut App, ui: &mut Ui, sheets: &[Sheet]) {
             continue;
         }
         let resp = ui.interact(r, ui.scope_id().with(("card", id)), Sense::click_and_drag());
+        hand(ui, &resp);
         let node = app.doc.nodes[&id].clone();
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Group, true, format!("Card: {}", node.text)));
         let gal = galley(app, ui, id);

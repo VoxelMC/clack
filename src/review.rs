@@ -154,6 +154,7 @@ pub fn show(app: &mut App, ui: &mut Ui, sheets: &[Sheet]) {
 fn sheet(app: &mut App, ui: &mut Ui, s: &Sheet, rects: &mut HashMap<Id, Rect>) {
     let (th, z) = (app.theme.clone(), app.canvas.zoom);
     let resp = ui.interact(s.rect, egui::Id::unique(("sheet", s.root)), Sense::click_and_drag());
+    crate::canvas::hand(ui, &resp);
     if resp.clicked() || resp.drag_started_by(PointerButton::Primary) {
         app.canvas.pick_sheet(s.root);
         app.review.selected = None;
@@ -163,7 +164,6 @@ fn sheet(app: &mut App, ui: &mut Ui, s: &Sheet, rects: &mut HashMap<Id, Rect>) {
     }
     if resp.dragged_by(PointerButton::Primary) {
         crate::canvas::shift(app, &s.nodes, resp.drag_delta());
-        ui.set_cursor_icon(CursorIcon::Grabbing);
     }
     resp.context_menu(|ui| crate::canvas::paragraph_menu(app, ui, s.root));
     let r = crate::theme::under_bar((9.0 * z).clamp(3.0, 14.0));

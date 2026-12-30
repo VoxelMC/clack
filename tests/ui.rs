@@ -802,3 +802,67 @@ fn nothing_random_crashes_it() {
         }
     }
 }
+
+#[test]
+fn the_bar_moves_the_whole_tree() {
+    let (mut h, _) = with(fan());
+    settle(&mut h);
+    let by = vec2(60.0, 90.0);
+    for clicked in [false, true] {
+        if clicked {
+            h.get_by_label("Click paragraph 1").click();
+            settle(&mut h);
+        }
+        let tree = h.state_mut().groups()[0].nodes.clone();
+        assert!(tree.len() > 3);
+        let was = h.state().doc.clone();
+        let bar = h.get_by_label_contains("¶ 1 ·").rect();
+        let at = bar.left_center() + vec2(bar.width() * 0.45, 0.0);
+        drag(&mut h, at, at + by);
+        settle(&mut h);
+        let zoom = h.state().canvas.zoom;
+        for (id, n) in &was.nodes {
+            let now = h.state().doc.nodes[id].pos;
+            let gone = vec2(now[0] - n.pos[0], now[1] - n.pos[1]) * zoom;
+            let want = if tree.contains(id) { by } else { vec2(0.0, 0.0) };
+            assert!((gone - want).length() < 2.0, "card {id} moved {gone:?}, not {want:?} (clicked: {clicked})");
+        }
+    }
+}
+
+#[test]
+fn a_hand_shows_what_can_be_moved() {
+    use egui::CursorIcon::{Default, Grab, Grabbing, PointingHand, Text};
+    let (mut h, _) = with(fan());
+    settle(&mut h);
+    let at = |h: &mut Harness<'_, App>, p: Pos2| {
+        h.event(Event::PointerMoved(p));
+        h.run_steps(3);
+        h.output().platform_output.cursor_icon
+    };
+    let card = h.state().canvas.card_rect(&h.state().doc, 1);
+    let bar = h.get_by_label_contains("¶ 1 ·").rect();
+    let bar = bar.left_center() + vec2(bar.width() * 0.45, 0.0);
+    assert_eq!(at(&mut h, pos2(600.0, 720.0)), Default);
+    for p in [card.center(), bar] {
+        assert_eq!(at(&mut h, p), Grab);
+        button(&mut h, p, true);
+        assert_eq!(at(&mut h, p), Grabbing);
+        assert_eq!(at(&mut h, p + vec2(30.0, 0.0)), Grabbing);
+        assert_eq!(at(&mut h, p), Grabbing);
+        button(&mut h, p, false);
+        assert_eq!(at(&mut h, p), Grab);
+    }
+    let cross = h.get_by_label("Remove: The city was never quiet.").rect().center();
+    assert_eq!(at(&mut h, cross), PointingHand);
+    // Once it is open, its words are for selecting.
+    click(&mut h, card.center());
+    assert_eq!(at(&mut h, card.center()), Text);
+    key(&mut h, Modifiers::NONE, Key::Escape);
+    // A clicked paragraph moves by its edge.
+    h.get_by_label("Click paragraph 2").click();
+    settle(&mut h);
+    let text = h.state().sentence_rects[&6];
+    assert_eq!(at(&mut h, text.center()), Text);
+    assert_eq!(at(&mut h, text.left_top() - vec2(8.0, 8.0)), Grab);
+}

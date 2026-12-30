@@ -9,7 +9,7 @@ A writing app where every sentence is a card. Lay your thoughts out on a canvas,
 3. **Review.** Click a sentence to mark it keep, rework or cut. Drag across words to highlight them. If a sentence leads to several others, you see every version of the paragraph: untick the ones you don't want.
 4. **Clack** (the same keys). Your ticked versions come back as cards, with the marks still on them. "to fix" takes you through them one by one.
 
-Every paragraph has a bar on top with its ¶ number and its own Click or Clack button, so you can read one while the rest are still cards. ⇧⌘↩ (Ctrl+Shift+Enter) does the same for the paragraph you're in. The bar counts its words, and gives a range when the versions differ. Drag the bar, or the edge of a clicked paragraph, to move it.
+Every paragraph has a bar on top with its ¶ number and its own Click or Clack button, so you can read one while the rest are still cards. ⇧⌘↩ (Ctrl+Shift+Enter) does the same for the paragraph you're in. The bar counts its words, and gives a range when the versions differ. Drag the bar, or the edge of a clicked paragraph, to move all of it. Dragging a card moves only that card.
 
 The round tick on the bar (⌘D) marks a paragraph as done and turns its bar green. It stays done if you reword it, but not if you add a sentence. The bottom bar counts how many are done, and splits the total word count into happy words (in done paragraphs) and WIP (everything else, loose cards included).
 
