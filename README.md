@@ -19,7 +19,7 @@ A paragraph has a × of its own, which moves all of it to the Shelf. The … bes
 
 Paragraphs read left to right across the canvas, then top to bottom. The ¶ numbers show the order. A card with no links stays out of the text unless you right-click it and choose "Use as its own paragraph". Copied and exported text leaves out sentences marked cut.
 
-Cards and paragraphs share one width, which you set in **Look** in `ch`: how many characters fit on a line. Change it and everything keeps its place next to everything else.
+Cards and paragraphs share one width, which you set in **Look** in `ch`: how many characters fit on a line. Change it and everything keeps its place next to everything else. Text size is there too, along with a switch to justify paragraphs.
 
 Drag on empty canvas to select several cards, holding Shift to add to what's selected. Drag with the right button to move around, and turn the mouse wheel to zoom in on the pointer. On a trackpad, two fingers move around and a pinch zooms. ⇧ with the wheel moves sideways. ⌘C copies the card or sentence you clicked, or the whole of a clicked paragraph. **Find** (⌘F) lights up every match, in cards and paragraphs alike. ↩ goes to the next one and ⇧↩ to the one before. All the shortcuts are under **Keys**.
 
@@ -76,6 +76,7 @@ Without them, builds still work but macOS warns about them.
 | `src/review.rs` | Clicked paragraphs: versions, marks, highlights |
 | `src/app.rs` | Window, panels, shortcuts, undo, saving |
 | `src/theme.rs` | Colours and grain |
+| `src/menu.rs` | The Mac's menu bar, and what each thing in it does |
 | `src/audio.rs` | The click, the clack and the smaller sounds, made in code |
 | `src/fonts.rs`, `src/store.rs` | System fonts, files |
 | `src/crash.rs` | Crash files |

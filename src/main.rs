@@ -19,7 +19,14 @@ fn main() -> eframe::Result {
     let result = eframe::run_native(
         "Clack",
         options,
-        Box::new(|cc| Ok(Box::new(App::new(&cc.egui_ctx, store, Some(Audio::start()))))),
+        Box::new(|cc| {
+            let app = App::new(&cc.egui_ctx, store, Some(Audio::start()));
+            #[cfg(target_os = "macos")]
+            if let Err(e) = clack::menu::install(&cc.egui_ctx, app.menu.0.clone()) {
+                crash::report(&format!("No menu bar: {e}"));
+            }
+            Ok(Box::new(app))
+        }),
     );
     if let Err(e) = &result {
         crash::report(&format!("The window failed: {e}"));

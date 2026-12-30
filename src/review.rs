@@ -185,6 +185,7 @@ fn compose(app: &App, path: &Path, wrap: f32, shared: impl Fn(Id) -> bool) -> (L
     let (th, size) = (&app.theme, app.settings.font_size);
     let mut job = LayoutJob::default();
     job.wrap.max_width = wrap;
+    job.justify = app.settings.justify;
     let mut segs: Vec<Seg> = Vec::new();
     let mut n = 0;
     for &id in path {

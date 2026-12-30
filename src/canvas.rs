@@ -129,6 +129,15 @@ impl State {
         self.current().or(self.sheet)
     }
 
+    /// Zooms with whatever is at `at` staying there.
+    pub fn zoom_to(&mut self, zoom: f32, at: Pos2) {
+        let new = zoom.clamp(0.2, 2.5);
+        let anchor = at - self.rect.min;
+        self.pan = anchor - (anchor - self.pan) * (new / self.zoom);
+        self.zoom = new;
+        self.glide = None;
+    }
+
     pub fn is_editing(&self) -> bool {
         self.editing.is_some()
     }
@@ -364,11 +373,7 @@ fn navigate(app: &mut App, ui: &Ui, bg: &egui::Response) {
         if zoom != 1.0
             && let Some(at) = at
         {
-            let new = (c.zoom * zoom).clamp(0.2, 2.5);
-            let anchor = at - c.rect.min;
-            c.pan = anchor - (anchor - c.pan) * (new / c.zoom);
-            c.zoom = new;
-            c.glide = None;
+            c.zoom_to(c.zoom * zoom, at);
         } else if scroll != Vec2::ZERO {
             c.pan += scroll;
             c.glide = None;
@@ -1016,7 +1021,7 @@ pub fn cross(p: &egui::Painter, at: Pos2, x: f32, ink: Color32) {
 }
 
 /// Things to do with a whole paragraph.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Para {
     Pick,
     Turn,

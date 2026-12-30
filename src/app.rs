@@ -4,6 +4,7 @@
 use crate::audio::{Audio, Sound};
 use crate::crash::{self, note};
 use crate::fonts::{self, Fonts};
+use crate::menu::Do;
 use crate::model::{Doc, Group, Id, Mark, Node};
 use crate::store::{Settings, Store, Sync};
 use crate::theme::{self, Theme, alpha};
@@ -32,6 +33,8 @@ pub struct App {
     fonts: Fonts,
     font_search: String,
     audio: Option<Audio>,
+    /// What was chosen from the menu bar arrives here.
+    pub menu: (mpsc::Sender<Do>, mpsc::Receiver<Do>),
     pub grain: egui::TextureHandle,
     pub canvas: canvas::State,
     pub review: review::State,
@@ -222,8 +225,11 @@ impl App {
             theme,
             themes,
             audio,
+            menu: mpsc::channel(),
             pieces,
         };
+        // Those keys zoom the canvas instead of the buttons.
+        ctx.options_mut(|o| o.zoom_with_keyboard = false);
         app.opened(ctx, sync);
         app
     }
@@ -525,13 +531,14 @@ impl App {
         self.turn(ctx, None, on);
     }
 
-    fn done_here(&mut self, ctx: &Context) {
+    /// Does something with the paragraph in hand.
+    fn para_here(&mut self, ctx: &Context, what: canvas::Para) {
         let groups = self.groups();
         let here = self.canvas.here();
         let g = here.and_then(|id| groups.iter().find(|g| g.nodes.contains(&id)));
         match (here, g) {
             (Some(id), Some(g)) if !g.loose || self.doc.is_clicked(g) => {
-                self.canvas.para = Some((id, canvas::Para::Done));
+                self.canvas.para = Some((id, what));
             }
             (Some(_), _) => self.say(ctx, "Link it to another sentence first", false),
             _ => self.say(ctx, "Choose a paragraph first", false),
@@ -738,7 +745,8 @@ impl App {
         let clean = self.file_title();
         let body = self.doc.export();
         let text = if markdown { format!("# {}\n\n{body}\n", self.doc.title) } else { format!("{body}\n") };
-        let Some(path) = rfd::FileDialog::new().set_file_name(format!("{clean}.{ext}")).save_file() else { return };
+        let ask = rfd::FileDialog::new().set_file_name(format!("{clean}.{ext}"));
+        let Some(path) = self.file_window(|| ask.save_file()) else { return };
         match std::fs::write(&path, text) {
             Ok(()) => self.say(ctx, format!("Saved {}", path.file_name().unwrap_or_default().to_string_lossy()), false),
             Err(e) => self.say(ctx, format!("Couldn't export: {e}"), false),
@@ -804,13 +812,15 @@ impl App {
         if let Some(dir) = self.file.as_ref().and_then(|p| p.parent()).filter(|d| d.is_dir()) {
             ask = ask.set_directory(dir);
         }
-        if let Some(path) = ask.set_file_name(format!("{}.clck", self.file_title())).save_file() {
+        let ask = ask.set_file_name(format!("{}.clck", self.file_title()));
+        if let Some(path) = self.file_window(|| ask.save_file()) {
             self.save_as(ctx, &path);
         }
     }
 
     fn ask_open_file(&mut self, ctx: &Context) {
-        if let Some(path) = rfd::FileDialog::new().add_filter("Clack", &["clck", "clack"]).pick_file() {
+        let ask = rfd::FileDialog::new().add_filter("Clack", &["clck", "clack"]);
+        if let Some(path) = self.file_window(|| ask.pick_file()) {
             self.open_file(ctx, &path);
         }
     }
@@ -846,7 +856,7 @@ impl App {
             self.turn_all(&ctx);
         }
         if hit(cmd, Key::D) {
-            self.done_here(&ctx);
+            self.para_here(&ctx, canvas::Para::Done);
         }
         if hit(cmd, Key::J) {
             self.next_fix(&ctx);
@@ -870,8 +880,8 @@ impl App {
         if hit(cmd, Key::F) {
             self.open_find();
         }
-        if hit(shift, Key::G) || hit(cmd, Key::G) {
-            let back = ctx.input(|i| i.modifiers.shift);
+        let back = hit(shift, Key::G);
+        if back || hit(cmd, Key::G) {
             if self.find.open {
                 self.go_find(if back { -1 } else { 1 });
             } else {
@@ -894,6 +904,59 @@ impl App {
         }
         if hit(cmd, Key::Num9) {
             self.canvas.fit = true;
+        }
+        let zoom = self.canvas.zoom;
+        for (key, to) in
+            [(Key::Equals, zoom * 1.2), (Key::Plus, zoom * 1.2), (Key::Minus, zoom / 1.2), (Key::Num0, 1.0)]
+        {
+            if hit(cmd, key) {
+                self.canvas.zoom_to(to, self.canvas.rect.center());
+            }
+        }
+        if hit(cmd, Key::Comma) {
+            self.show_look ^= true;
+        }
+    }
+
+    /// Does what was chosen from the menu bar.
+    fn menus(&mut self, ctx: &Context) {
+        let chosen: Vec<Do> = self.menu.1.try_iter().collect();
+        for act in chosen {
+            note(format!("Menu: {act:?}"));
+            match act {
+                Do::Press(modifiers, key) => ctx.input_mut(|i| {
+                    i.events.push(egui::Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers,
+                    });
+                }),
+                Do::Cut => ctx.send_viewport_cmd(egui::ViewportCommand::RequestCut),
+                Do::Copy => ctx.send_viewport_cmd(egui::ViewportCommand::RequestCopy),
+                Do::Paste => ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste),
+                Do::Export(markdown) => self.export(ctx, markdown),
+                Do::Para(what) => self.para_here(ctx, what),
+                Do::Review(on) => self.turn(ctx, None, on),
+                Do::Shelf => self.show_shelf ^= true,
+                Do::Keys => self.show_help ^= true,
+                Do::Crashes => self.show_crashes(ctx),
+            }
+        }
+    }
+
+    /// Waits for one of the system's file windows. Menu keys pressed meanwhile
+    /// were not meant for the canvas.
+    fn file_window(&self, ask: impl FnOnce() -> Option<PathBuf>) -> Option<PathBuf> {
+        let path = ask();
+        self.menu.1.try_iter().for_each(drop);
+        path
+    }
+
+    fn show_crashes(&mut self, ctx: &Context) {
+        if let Err(e) = crash::open_folder(&self.store.crashes()) {
+            self.say(ctx, format!("Couldn't open {}: {e}", self.store.crashes().display()), false);
         }
     }
 
@@ -1118,9 +1181,7 @@ impl App {
         }
         ui.separator();
         if ui.button("Show crash files").on_hover_text("Saved here if Clack ever closes by itself").clicked() {
-            if let Err(e) = crash::open_folder(&self.store.crashes()) {
-                self.say(&ctx, format!("Couldn't open {}: {e}", self.store.crashes().display()), false);
-            }
+            self.show_crashes(&ctx);
             ui.close();
         }
         if ui
@@ -1228,7 +1289,7 @@ impl App {
             // Shorter lists in a short window, so that the sliders still fit.
             let tall = ctx.content_rect().height();
             ui.label("Theme");
-            egui::ScrollArea::vertical().id_salt("themes").max_height((tall - 568.0).clamp(84.0, 232.0)).show(
+            egui::ScrollArea::vertical().id_salt("themes").max_height((tall - 600.0).clamp(84.0, 232.0)).show(
                 ui,
                 |ui| {
                     for t in &themes {
@@ -1268,7 +1329,7 @@ impl App {
             let mut pick = None;
             egui::ScrollArea::vertical()
                 .id_salt("fonts")
-                .max_height((tall - 680.0).clamp(56.0, 120.0))
+                .max_height((tall - 712.0).clamp(56.0, 120.0))
                 .auto_shrink([false, true])
                 .show_rows(ui, 24.0, names.len(), |ui, rows| {
                     for n in &names[rows] {
@@ -1291,13 +1352,24 @@ impl App {
             let mut changed = false;
             egui::Grid::new("sliders").num_columns(2).show(ui, |ui| {
                 ui.label("Width").on_hover_text("How many characters fit across a card or a paragraph");
-                changed |= ui.add(egui::Slider::new(&mut s.ch, 20.0..=80.0).step_by(1.0).suffix(" ch")).changed();
+                changed |= ui
+                    .add(
+                        egui::Slider::new(&mut s.ch, 20.0..=80.0)
+                            .step_by(1.0)
+                            .suffix(" ch")
+                            .update_while_editing(false),
+                    )
+                    .changed();
                 ui.end_row();
-                for (label, value, range) in [
-                    ("Text size", &mut s.font_size, 12.0..=28.0),
-                    ("Grain", &mut s.grain, 0.0..=1.0),
-                    ("Sound", &mut s.volume, 0.0..=1.0),
-                ] {
+                // Drag for a size, or click the number and type one.
+                ui.label("Text size");
+                let size = egui::Slider::new(&mut s.font_size, 10.0..=40.0)
+                    .step_by(0.5)
+                    .suffix(" pt")
+                    .custom_formatter(|n, _| n.to_string());
+                changed |= ui.add(size.update_while_editing(false)).changed();
+                ui.end_row();
+                for (label, value, range) in [("Grain", &mut s.grain, 0.0..=1.0), ("Sound", &mut s.volume, 0.0..=1.0)] {
                     ui.label(label);
                     let r = ui.add(egui::Slider::new(value, range).show_value(false));
                     changed |= r.changed();
@@ -1310,6 +1382,7 @@ impl App {
                     ui.end_row();
                 }
             });
+            changed |= ui.checkbox(&mut s.justify, "Justify paragraphs").changed();
             changed |= ui.checkbox(&mut s.motion, "Animate click, clack and tidy").changed();
             self.settings_dirty |= changed;
         });
@@ -1410,7 +1483,7 @@ impl App {
                 ("More for a card or paragraph", "Right-click, or its … button".into()),
                 ("Select several", "Drag, or ⇧ and click".into()),
                 ("Move around", "Right-drag, or two fingers".into()),
-                ("Zoom", "Mouse wheel, or pinch".into()),
+                ("Zoom", format!("Mouse wheel, pinch, {}, {}", c(Key::Equals), c(Key::Minus))),
                 ("Find, next, previous", format!("{}, ↩, ⇧↩", c(Key::F))),
                 ("Next thing to fix", c(Key::J)),
                 ("Save, open a file", format!("{}, {}", c(Key::S), c(Key::O))),
@@ -1504,6 +1577,7 @@ impl eframe::App for App {
             self.say(&ctx, format!("{missing} isn't installed here, so this is Lora"), false);
         }
         self.fly(&ctx);
+        self.menus(&ctx);
         self.shortcuts(ui);
         self.refresh_find();
         let size: Vec2 = ctx.content_rect().size();

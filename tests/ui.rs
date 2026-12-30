@@ -785,6 +785,7 @@ fn nothing_random_crashes_it() {
             (state >> 11) % n
         };
         let (mut h, _) = with(fan());
+        h.state_mut().settings.justify = seed % 2 == 1;
         h.run_steps(5);
         for step in 0..250 {
             // Mostly on cards and their buttons. Never the title menu, which
@@ -1355,4 +1356,159 @@ fn cards_sound_when_made_and_removed() {
     key(&mut h, Modifiers::COMMAND, Key::A);
     key(&mut h, Modifiers::NONE, Key::Delete);
     assert_eq!((heard(), h.state().doc.nodes.len()), (vec![Sound::Remove], 0));
+}
+
+#[test]
+fn justified_paragraphs_reach_both_edges() {
+    let mut d = Doc::new("Edges");
+    let ids = d.import(
+        "The city was never quiet, and it hummed through the walls at night. By morning nobody remembered the \
+         noise, or would admit to it. I moved there in the spring and told everyone it was for work.",
+        [0.0, 0.0],
+        6,
+    );
+    d.nodes.get_mut(&ids[0]).unwrap().highlight(4..40);
+    d.nodes.get_mut(&ids[1]).unwrap().mark = Mark::Cut;
+    let (mut h, store) = with(d);
+    settle(&mut h);
+    h.get_by_label("Click paragraph 1").click();
+    settle(&mut h);
+    let before = boxes(&mut h);
+    shot(&mut h, "ragged");
+    h.get_by_label("Look").click();
+    h.run_steps(5);
+    h.get_by_label("Justify paragraphs").click();
+    settle(&mut h);
+    shot(&mut h, "justified-look");
+    h.get_all_by_label("Look").next().unwrap().click();
+    settle(&mut h);
+    assert!(h.state().settings.justify);
+    // The lines are the same ones, so the box is too.
+    assert_eq!(boxes(&mut h), before);
+    shot(&mut h, "justified");
+    drop(h);
+    assert!(open(&store).state().settings.justify);
+
+    // Straight on both sides at any zoom, with only the spaces wider.
+    let ctx = with(Doc::new("Plain")).0.ctx.clone();
+    let text = "Some words of quite different lengths, enough of them to run on over several lines.\nThen a \
+                break,  and extraordinarily-uninterruptible-hyphenated-words-too-long-to-fit-anywhere to end with.";
+    for z in [0.37, 0.8, 1.0, 1.3, 2.4] {
+        let lay = |justify| {
+            let look = egui::TextFormat::simple(egui::FontId::proportional(17.0), egui::Color32::BLACK);
+            let mut job = egui::text::LayoutJob::single_section(text.into(), look);
+            job.wrap.max_width = 210.0;
+            job.justify = justify;
+            ctx.fonts_mut(|f| clack::layout::zoomed(f, job, z))
+        };
+        let (plain, full) = (lay(false), lay(true));
+        assert_eq!((full.job.text.as_str(), full.rows.len()), (text, plain.rows.len()));
+        for (i, (a, b)) in plain.rows.iter().zip(&full.rows).enumerate() {
+            let line = |r: &egui::epaint::text::PlacedRow| r.glyphs.iter().map(|g| g.chr).collect::<String>();
+            assert_eq!((line(a), a.pos), (line(b), b.pos));
+            let end =
+                |r: &egui::epaint::text::PlacedRow| r.glyphs.iter().rfind(|g| !g.chr.is_whitespace()).unwrap().max_x();
+            if b.ends_with_newline || i + 1 == full.rows.len() || !line(b).trim().contains(' ') {
+                assert!((end(a) - end(b)).abs() < 1.5, "{z}: {} {} {:?}", end(a), end(b), line(b));
+            } else {
+                assert!((end(b) - 210.0 * z).abs() < 1.5, "{z}: {} in {:?}", end(b), line(b));
+            }
+            for (p, q) in b.glyphs.windows(2).map(|w| (&w[0], &w[1])).filter(|w| !w.0.chr.is_whitespace()) {
+                assert!(q.pos.x - p.max_x() < 1.1, "{z}: letters apart in {:?}", line(b));
+            }
+        }
+    }
+}
+
+#[test]
+fn text_size_can_be_typed() {
+    let (mut h, _) = with(fan());
+    h.get_by_label("Look").click();
+    settle(&mut h);
+    let number = h.get_all_by_role(egui::Role::SpinButton).nth(1).unwrap().rect().center();
+    click(&mut h, number);
+    key(&mut h, Modifiers::COMMAND, Key::A);
+    typed(&mut h, "22.5");
+    assert_eq!(h.state().settings.font_size, 17.0);
+    key(&mut h, Modifiers::NONE, Key::Enter);
+    assert_eq!(h.state().settings.font_size, 22.5);
+    shot(&mut h, "size-typed");
+    // Out of range lands on the nearest size there is.
+    click(&mut h, number);
+    key(&mut h, Modifiers::COMMAND, Key::A);
+    typed(&mut h, "900");
+    key(&mut h, Modifiers::NONE, Key::Enter);
+    assert_eq!(h.state().settings.font_size, 40.0);
+}
+
+#[test]
+fn the_menu_bar_does_what_it_says() {
+    use clack::menu::{BAR, Do, Item, LOOK};
+    let all: Vec<&Item> = BAR.iter().flat_map(|(_, items)| items.iter()).chain([&LOOK]).collect();
+    // No two share their keys.
+    let keys: Vec<_> = all.iter().filter_map(|i| i.keys()).map(|k| format!("{k:?}")).collect();
+    assert_eq!(keys.iter().collect::<std::collections::BTreeSet<_>>().len(), keys.len());
+
+    let (mut h, _) = with(fan());
+    settle(&mut h);
+    let pick = |h: &mut Harness<'_, App>, name: &str| {
+        let act = all.iter().find_map(|i| match i {
+            Item::Do(n, act) if *n == name => Some(*act),
+            _ => None,
+        });
+        h.state().menu.0.send(act.unwrap()).unwrap();
+        settle(h);
+    };
+    let zoom = h.state().canvas.zoom;
+    pick(&mut h, "Zoom In");
+    assert!((h.state().canvas.zoom / zoom - 1.2).abs() < 0.01);
+    pick(&mut h, "Zoom Out");
+    assert!((h.state().canvas.zoom / zoom - 1.0).abs() < 0.01);
+    pick(&mut h, "Actual Size");
+    assert_eq!((h.state().canvas.zoom, h.ctx.zoom_factor()), (1.0, 1.0));
+    pick(&mut h, "Show All");
+    assert!((h.state().canvas.zoom - zoom).abs() < 0.01);
+
+    pick(&mut h, "Review");
+    assert_eq!(h.state().doc.clicked.len(), h.state().doc.nodes.len());
+    pick(&mut h, "Write");
+    assert!(h.state().doc.clicked.is_empty());
+
+    // With nothing in hand there is nothing to do, and it says so.
+    let was = h.state().doc.nodes.len();
+    pick(&mut h, "Move to the Shelf");
+    assert_eq!(h.state().doc.nodes.len(), was);
+    let card = h.state().canvas.card_rect(&h.state().doc, 6).center();
+    click(&mut h, card);
+    pick(&mut h, "Duplicate");
+    assert_eq!(h.state().doc.nodes.len(), was + 2);
+    pick(&mut h, "Undo");
+    assert_eq!(h.state().doc.nodes.len(), was);
+    pick(&mut h, "Redo");
+    assert_eq!(h.state().doc.nodes.len(), was + 2);
+    let card = h.state().canvas.card_rect(&h.state().doc, 6).center();
+    click(&mut h, card);
+    pick(&mut h, "Move to the Shelf");
+    assert_eq!((h.state().doc.nodes.len(), h.state().doc.shelf.len()), (was, 2));
+
+    // Undo and Select All go to an open card's own text first.
+    let card = h.state().canvas.card_rect(&h.state().doc, 1).center();
+    click(&mut h, card);
+    let first = h.state().doc.nodes[&1].text.clone();
+    pick(&mut h, "Select All");
+    typed(&mut h, "Gone.");
+    assert_eq!(h.state().doc.nodes[&1].text, "Gone.");
+    pick(&mut h, "Undo");
+    assert_eq!(h.state().doc.nodes[&1].text, first);
+
+    // Everything else at least does no harm, but for what opens a window of
+    // the system's.
+    for i in &all {
+        if let Item::Do(name, act) = i
+            && !matches!(act, Do::Export(_) | Do::Crashes)
+            && !["Open…", "Save", "Save As…"].contains(name)
+        {
+            pick(&mut h, name);
+        }
+    }
 }

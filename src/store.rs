@@ -19,6 +19,8 @@ pub struct Settings {
     /// How many characters fit across a card or a paragraph: the width of a 0
     /// in the writing font, like `ch` in CSS.
     pub ch: f32,
+    /// Paragraphs reach both edges.
+    pub justify: bool,
     pub grain: f32,
     pub volume: f32,
     pub motion: bool,
@@ -33,6 +35,7 @@ impl Default for Settings {
             font: "Lora".into(),
             font_size: 17.0,
             ch: 36.0,
+            justify: false,
             grain: 0.6,
             volume: 0.7,
             motion: true,
