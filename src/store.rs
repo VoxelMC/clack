@@ -24,6 +24,8 @@ pub struct Settings {
     pub grain: f32,
     pub volume: f32,
     pub motion: bool,
+    /// Fetch newer versions of Clack by itself.
+    pub updates: bool,
     pub last_doc: Option<String>,
     pub window: [f32; 2],
 }
@@ -39,6 +41,7 @@ impl Default for Settings {
             grain: 0.6,
             volume: 0.7,
             motion: true,
+            updates: true,
             last_doc: None,
             window: [1240.0, 800.0],
         }

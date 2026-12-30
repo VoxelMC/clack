@@ -25,15 +25,21 @@ Drag on empty canvas to select several cards, holding Shift to add to what's sel
 
 ## Install
 
-Open the latest run under **Actions → build** and download the file for your computer.
+Download the file for your computer from the [latest release](https://github.com/VoxelMC/clack/releases/latest).
 
-**Mac:** open `Clack.dmg` and drag Clack to Applications. If the build wasn't signed with an Apple developer certificate, macOS will refuse to open it the first time. Go to System Settings → Privacy & Security and choose **Open Anyway**.
+**Mac:** open `Clack.dmg` and drag Clack to Applications. Opened straight from the disk image, it can't update itself. If the build wasn't signed with an Apple developer certificate, macOS will refuse to open it the first time. Go to System Settings → Privacy & Security and choose **Open Anyway**.
 
-**Windows:** run `clack.exe`. If SmartScreen appears, choose More info → Run anyway.
+**Windows:** put `Clack-windows.exe` in a folder of your own and run it. If SmartScreen appears, choose More info → Run anyway.
+
+**Linux:** make `Clack-linux` executable (`chmod +x Clack-linux`) and run it.
+
+### Updates
+
+Clack looks for a new version on GitHub when it opens and every few hours after that. It downloads it, checks it, and puts it in place while you write. The new version starts the next time you open Clack, or right away with **Restart now**. **Check for updates** is in the title menu, and on a Mac in the Clack menu too. To turn updates off, untick **Keep Clack up to date** in **Look**. If Clack can't write to the folder it's in, it offers the download instead.
 
 ## Your files
 
-Everything stays on your computer and saves as you type. Each piece is a JSON file:
+Everything you write stays on your computer and saves as you type. Each piece is a JSON file:
 
 - Mac: `~/Library/Application Support/io.github.VoxelMC.Clack/writing`
 - Windows: `%APPDATA%\VoxelMC\Clack\data\writing`
@@ -52,6 +58,10 @@ Clack saves a text file with the error, where in the code it happened, your syst
 ## Build it yourself
 
 Install [Rust](https://rustup.rs), then run `cargo run --release`. On Linux you also need `libasound2-dev`. `./packaging/mac.sh && ./packaging/sign.sh` makes the Mac disk image, signed with your Developer ID if its certificate is in your keychain.
+
+### Putting out a new version
+
+Raise `version` in `Cargo.toml`, run `cargo check` so `Cargo.lock` follows, and merge that to `main`. Once the builds pass, GitHub makes the release and every copy of Clack picks it up. Merges that leave the number alone release nothing.
 
 ### Signing the Mac builds
 
@@ -80,5 +90,6 @@ Without them, builds still work but macOS warns about them.
 | `src/audio.rs` | The click, the clack and the smaller sounds, made in code |
 | `src/fonts.rs`, `src/store.rs` | System fonts, files |
 | `src/crash.rs` | Crash files |
+| `src/update.rs` | Finding and fetching newer versions |
 
 Lora is included under the SIL Open Font License (`assets/Lora-OFL.txt`), and so are the key signs, which are a small cut of Inter (`assets/Keys-OFL.txt`).

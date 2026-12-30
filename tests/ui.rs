@@ -1447,8 +1447,8 @@ fn text_size_can_be_typed() {
 
 #[test]
 fn the_menu_bar_does_what_it_says() {
-    use clack::menu::{BAR, Do, Item, LOOK};
-    let all: Vec<&Item> = BAR.iter().flat_map(|(_, items)| items.iter()).chain([&LOOK]).collect();
+    use clack::menu::{BAR, Do, Item, LOOK, UPDATE};
+    let all: Vec<&Item> = BAR.iter().flat_map(|(_, items)| items.iter()).chain([&LOOK, &UPDATE]).collect();
     // No two share their keys.
     let keys: Vec<_> = all.iter().filter_map(|i| i.keys()).map(|k| format!("{k:?}")).collect();
     assert_eq!(keys.iter().collect::<std::collections::BTreeSet<_>>().len(), keys.len());
@@ -1515,4 +1515,45 @@ fn the_menu_bar_does_what_it_says() {
             pick(&mut h, name);
         }
     }
+}
+
+#[test]
+fn a_newer_clack_is_offered_once() {
+    use clack::update::Status;
+    let (mut h, _) = with(fan());
+    settle(&mut h);
+    let tell = |h: &mut Harness<'_, App>, s: Status| {
+        h.state().updates.news.0.send(s).unwrap();
+        h.run_steps(3);
+    };
+    // Nobody asked, so there is nothing to say.
+    tell(&mut h, Status::Newest);
+    tell(&mut h, Status::Failed("offline".into()));
+    assert!(h.query_by_label_contains("newest").is_none() && h.query_by_label_contains("offline").is_none());
+
+    tell(&mut h, Status::Ready("9.0.0".into(), "/nowhere/clack".into()));
+    assert!(h.query_by_label("Restart now").is_some());
+    shot(&mut h, "update-ready");
+    h.run_steps(60 * 13);
+    assert!(h.query_by_label("Restart now").is_none());
+
+    // It stays in the title menu, and restarting closes the window.
+    h.get_by_label("City essay").click();
+    h.run_steps(5);
+    shot(&mut h, "update-menu");
+    h.get_by_label("Restart to get Clack 9.0.0").click();
+    h.run_steps(1);
+    let closes = |h: &Harness<'_, App>| {
+        h.output().viewport_output.values().any(|v| v.commands.contains(&egui::ViewportCommand::Close))
+    };
+    let mut closed = closes(&h);
+    for _ in 0..3 {
+        h.step();
+        closed |= closes(&h);
+    }
+    assert!(closed);
+
+    let (mut h, _) = with(fan());
+    tell(&mut h, Status::ByHand("9.0.0".into()));
+    assert!(h.query_by_label("Download").is_some());
 }
