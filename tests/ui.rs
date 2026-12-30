@@ -603,6 +603,34 @@ fn a_paragraph_can_be_done() {
 }
 
 #[test]
+fn done_paragraphs_stay_together() {
+    let (mut h, _) = with(fan());
+    settle(&mut h);
+    let label = |h: &mut Harness<'_, App>, l: &str| {
+        h.get_by_label(l).click();
+        settle(h);
+        h.state().doc.clicked.iter().copied().collect::<Vec<_>>()
+    };
+    label(&mut h, "Paragraph 2 is done");
+    assert_eq!(label(&mut h, "Stage: Review").len(), 7);
+    // Write breaks up the other one, and so does the big button.
+    assert_eq!(label(&mut h, "Stage: Write"), [6, 7]);
+    shot(&mut h, "done-stays");
+    assert_eq!(label(&mut h, "Click now").len(), 7);
+    assert_eq!(label(&mut h, "Clack now"), [6, 7]);
+    // Its own button still opens it.
+    label(&mut h, "Show all");
+    assert!(label(&mut h, "Clack paragraph 2").is_empty());
+    // With all of them done nothing moves, but you are back to writing.
+    label(&mut h, "Paragraph 1 is done");
+    assert_eq!(label(&mut h, "Stage: Review").len(), 7);
+    assert_eq!(label(&mut h, "Stage: Write").len(), 7);
+    h.get_by_label("Click now");
+    assert_eq!(label(&mut h, "Stage: Review").len(), 7);
+    h.get_by_label("Clack now");
+}
+
+#[test]
 fn the_cross_removes_a_card() {
     let (mut h, _) = with(fan());
     settle(&mut h);
@@ -675,6 +703,10 @@ fn panels_and_themes() {
     h.get_by_label("Keys").click();
     settle(&mut h);
     shot(&mut h, "keys");
+    h.ctx.set_os(egui::os::OperatingSystem::Mac);
+    settle(&mut h);
+    h.get_by_label("⇧⌘↩");
+    shot(&mut h, "keys-mac");
 }
 
 #[test]

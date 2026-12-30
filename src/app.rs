@@ -39,7 +39,9 @@ pub struct App {
     flights: HashMap<Id, Flight>,
     now: f64,
     /// Set while everything is clicking (true) or clacking (false).
-    turning: Option<bool>,
+    /// Went back to writing. Done paragraphs stay together, so what is on the
+    /// canvas can't always tell.
+    writing: bool,
     undo: Vec<Doc>,
     redo: Vec<Doc>,
     rev: u64,
@@ -136,13 +138,22 @@ fn welcome() -> Doc {
     let b = d.add_variant(first[2], 6);
     d.nodes.get_mut(&b).unwrap().text =
         "Not sure how it ends? Give a card two endings, and choose when you read it back.".into();
-    d.add(
-        "Double-click anywhere to start a sentence. Enter adds the next one, Shift+Enter tries it another way.",
-        [680.0, 0.0],
-        3,
-    );
+    d.add("Double-click anywhere to start a sentence. ↩ adds the next one, ⇧↩ tries it another way.", [680.0, 0.0], 3);
     d.tidy(&|_| 116.0, 0.0);
     d
+}
+
+/// A shortcut as the signs on its keys: ⇧⌘↩ on a Mac, Ctrl ⇧ ↩ elsewhere.
+pub fn keys(ctx: &Context, m: Modifiers, key: Key) -> String {
+    let key = match key {
+        Key::Enter => "↩",
+        _ => key.symbol_or_name(),
+    };
+    let mac = ctx.os().is_mac();
+    let (command, between) = if mac { ("⌘", "") } else { ("Ctrl", " ") };
+    let (command, shift) = (m.command.then_some(command), m.shift.then_some("⇧"));
+    let order = if mac { [shift, command] } else { [command, shift] };
+    order.into_iter().flatten().chain([key]).collect::<Vec<_>>().join(between)
 }
 
 impl App {
@@ -172,7 +183,7 @@ impl App {
             font_search: String::new(),
             flights: HashMap::new(),
             now: 0.0,
-            turning: None,
+            writing: false,
             undo: Vec::new(),
             redo: Vec::new(),
             rev: 0,
@@ -240,6 +251,7 @@ impl App {
         let Some(doc) = from.pop() else { return };
         to.push(self.doc.clone());
         self.doc = doc;
+        self.writing = false;
         self.flights.clear();
         self.canvas.forget_missing(&self.doc);
         self.review = Default::default();
@@ -263,36 +275,39 @@ impl App {
     fn fly(&mut self, ctx: &Context) {
         self.now = ctx.input(|i| i.time);
         self.flights.retain(|_, f| self.now - f.start < ANIMATION);
-        if self.flights.is_empty() {
-            self.turning = None;
-        } else {
+        if !self.flights.is_empty() {
             ctx.request_repaint();
         }
     }
 
     /// Nothing is left to click together.
-    fn all_clicked(&mut self) -> bool {
+    fn reviewing(&mut self) -> bool {
         let groups = self.groups();
-        !self.doc.clicked.is_empty() && self.doc.in_text(&groups).all(|g| self.doc.is_clicked(g))
+        !self.writing && !self.doc.clicked.is_empty() && self.doc.in_text(&groups).all(|g| self.doc.is_clicked(g))
     }
 
     /// Clicks (`on`) or clacks the paragraph that holds a sentence, or all.
+    /// Clacking all leaves the ones that are done together.
     pub fn turn(&mut self, ctx: &Context, which: Option<Id>, on: bool) {
         let (word, n) = (if on { "Click" } else { "Clack" }, self.doc.nodes.len());
         note(
             which.map_or(format!("{word} all, {n} sentences"), |id| format!("{word} paragraph of {id}, {n} sentences")),
         );
+        if on || which.is_none() {
+            self.writing = !on;
+        }
         self.canvas.stop_editing(&mut self.doc);
         self.touch();
         let groups = self.groups();
-        if groups.is_empty() {
+        if groups.is_empty() && on {
             return self.say(ctx, "Nothing to click together yet. Write a sentence first.", false);
         }
         let chosen: Vec<Group> = match which {
             Some(id) => groups.iter().filter(|g| g.nodes.contains(&id)).cloned().collect(),
             None => self.doc.in_text(&groups).cloned().collect(),
         };
-        let chosen: Vec<Group> = chosen.into_iter().filter(|g| self.doc.is_clicked(g) != on).collect();
+        let stays = |g: &Group| self.doc.is_clicked(g) == on || which.is_none() && !on && self.doc.is_done(g);
+        let chosen: Vec<Group> = chosen.into_iter().filter(|g| !stays(g)).collect();
         if chosen.is_empty() {
             return;
         }
@@ -339,7 +354,6 @@ impl App {
             }
         }
         self.now = start;
-        self.turning = which.is_none().then_some(on);
         self.play(if on { Sound::Click } else { Sound::Clack });
     }
 
@@ -478,7 +492,7 @@ impl App {
     }
 
     fn turn_all(&mut self, ctx: &Context) {
-        let on = !self.all_clicked();
+        let on = !self.reviewing();
         self.turn(ctx, None, on);
     }
 
@@ -611,6 +625,7 @@ impl App {
             Err(e) => return self.say(ctx, format!("Couldn't open that one: {e}"), false),
         };
         self.doc = doc;
+        self.writing = false;
         self.settings.last_doc = Some(name.clone());
         self.settings_dirty = true;
         self.name = name;
@@ -809,18 +824,12 @@ impl App {
         self.stage_strip(ui, &ctx, bar);
     }
 
-    /// The cycle: write, click, review, clack, and round again.
+    /// Where you are, and the way to the other one.
     fn stage_strip(&mut self, ui: &mut Ui, ctx: &Context, bar: Rect) {
         let t = self.theme.clone();
-        let review = self.all_clicked();
-        let now = match self.turning {
-            Some(true) => 1,
-            Some(false) => 3,
-            None if review => 2,
-            None => 0,
-        };
-        let (step, h) = (78.0, 28.0);
-        let strip = Rect::from_center_size(bar.center(), vec2(step * 4.0, h));
+        let now = usize::from(self.reviewing());
+        let (step, h) = (84.0, 28.0);
+        let strip = Rect::from_center_size(bar.center(), vec2(step * 2.0, h));
         let p = ui.painter().clone();
         p.rect(strip, 8.0, theme::mix(t.panel, t.bg, 0.6), Stroke::new(1.0, t.outline), StrokeKind::Middle);
         let x = ctx.animate_value_with_time(
@@ -830,7 +839,7 @@ impl App {
         );
         let pill = Rect::from_min_size(strip.min + vec2(x * step, 0.0), vec2(step, h)).shrink(3.0);
         p.rect(pill, 6.0, t.accent, Stroke::new(1.0, t.outline), StrokeKind::Middle);
-        for (i, label) in ["Write", "Click", "Review", "Clack"].into_iter().enumerate() {
+        for (i, label) in ["Write", "Review"].into_iter().enumerate() {
             let r = Rect::from_min_size(strip.min + vec2(i as f32 * step, 0.0), vec2(step, h));
             let resp = ui
                 .interact(r, egui::Id::unique(("stage", i)), Sense::click())
@@ -844,12 +853,9 @@ impl App {
                 t.muted
             };
             p.text(r.center(), Align2::CENTER_CENTER, label, egui::FontId::proportional(14.0), color);
-            if resp.clicked() {
-                // With only some paragraphs clicked you are still writing, so
-                // "Write" has nothing to do. "Clack" breaks up those few.
-                if i != 0 || review {
-                    self.turn(ctx, None, i == 1 || i == 2);
-                }
+            let hint = ["Break up every paragraph that isn't done", "Click every paragraph together"][i];
+            if resp.on_hover_text(hint).clicked() {
+                self.turn(ctx, None, i == 1);
             }
         }
     }
@@ -938,7 +944,7 @@ impl App {
     fn bottom_bar(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         let bar = ui.max_rect();
-        let writing = !self.all_clicked();
+        let writing = !self.reviewing();
         ui.horizontal_centered(|ui| {
             let groups = self.groups();
             let words = self.doc.words();
@@ -990,7 +996,7 @@ impl App {
         p.rect_filled(r, 8.0, fill);
         theme::paint_grain(p, &self.grain, r, 8.0, self.settings.grain * 0.5);
         p.rect_stroke(r, 8.0, Stroke::new(1.0, t.outline), StrokeKind::Middle);
-        let keys = ctx.format_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::Enter));
+        let keys = keys(&ctx, Modifiers::COMMAND, Key::Enter);
         let mut job = LayoutJob::default();
         let ink = t.on_accent();
         job.append(word, 0.0, TextFormat::simple(egui::FontId::proportional(17.0), ink));
@@ -1162,34 +1168,31 @@ impl App {
     fn help_window(&mut self, ctx: &Context) {
         let mut open = self.show_help;
         panel(ctx, "Keys", &mut open, 350.0, |ui| {
-            let c = |k| ctx.format_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, k));
+            let c = |k| keys(ctx, Modifiers::COMMAND, k);
             let rows: Vec<(&str, String)> = vec![
                 ("Click or clack everything", c(Key::Enter)),
-                (
-                    "Click or clack this paragraph",
-                    ctx.format_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::SHIFT, Key::Enter)),
-                ),
+                ("Click or clack this paragraph", keys(ctx, Modifiers::COMMAND | Modifiers::SHIFT, Key::Enter)),
                 ("Mark this paragraph as done", c(Key::D)),
                 ("New sentence", "Double-click".into()),
-                ("Next sentence, or split at the cursor", "Enter".into()),
-                ("Try it another way", "Shift+Enter".into()),
-                ("Start a new paragraph", "Enter on an empty card".into()),
-                ("Move along the chain", "Tab, Shift+Tab".into()),
+                ("Next sentence, or split at the cursor", "↩".into()),
+                ("Try it another way", "⇧↩".into()),
+                ("Start a new paragraph", "↩ on an empty card".into()),
+                ("Move along the chain", "⇥, ⇧⇥".into()),
                 ("Link", "Drag the dot under a card".into()),
                 ("Unlink", "Click the middle of a line".into()),
                 ("Move a whole paragraph", "Drag the bar on top".into()),
                 ("Copy a card, sentence or paragraph", c(Key::C)),
-                ("Remove a sentence or paragraph", "Click its ×, or Delete".into()),
+                ("Remove a sentence or paragraph", "Click its ×, or ⌫".into()),
                 ("More for a card or paragraph", "Right-click, or its … button".into()),
-                ("Select several", "Drag, or Shift+click".into()),
+                ("Select several", "Drag, or ⇧ and click".into()),
                 ("Move around", "Right-drag, or scroll".into()),
-                ("Find, next, previous", format!("{}, Enter, Shift+Enter", c(Key::F))),
+                ("Find, next, previous", format!("{}, ↩, ⇧↩", c(Key::F))),
                 ("Next thing to fix", c(Key::J)),
                 ("Save a copy, open a file", format!("{}, {}", c(Key::S), c(Key::O))),
                 ("Tidy, show all", format!("{}, {}", c(Key::L), c(Key::Num9))),
                 ("In a paragraph: highlight", "Drag, or double-click".into()),
                 ("In a paragraph: keep, rework, cut, clear", "1, 2, 3, 0".into()),
-                ("In a paragraph: move between sentences", "Arrow keys".into()),
+                ("In a paragraph: move between sentences", "← ↑ ↓ →".into()),
             ];
             egui::Grid::new("keys").num_columns(2).spacing([18.0, 7.0]).show(ui, |ui| {
                 for (what, key) in rows {

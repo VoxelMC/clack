@@ -1,5 +1,6 @@
 //! Lora is built in and draws the interface. The writing itself uses `TEXT`,
-//! which is Lora or any font installed on the computer.
+//! which is Lora or any font installed on the computer. Lora has no signs for
+//! keys, so those come from a small cut of Inter.
 
 use egui::{Context, FontData, FontDefinitions, FontFamily, FontId};
 use std::sync::{Arc, mpsc};
@@ -101,11 +102,14 @@ pub fn definitions(chosen: Option<FontData>) -> FontDefinitions {
     let mut add = |name: &str, data: FontData| d.font_data.insert(name.into(), Arc::new(data));
     add("Lora", FontData::from_static(include_bytes!("../assets/Lora.ttf")));
     add("Lora Italic", FontData::from_static(include_bytes!("../assets/Lora-Italic.ttf")));
+    add("Keys", FontData::from_static(include_bytes!("../assets/Keys.ttf")));
     let has_chosen = chosen.is_some();
     if let Some(c) = chosen {
         add("chosen", c);
     }
-    let family = |first: &[&str]| first.iter().map(|s| s.to_string()).chain(fallback.clone()).collect::<Vec<_>>();
+    let family = |first: &[&str]| {
+        first.iter().copied().chain(["Keys"]).map(String::from).chain(fallback.clone()).collect::<Vec<_>>()
+    };
     let writing: &[&str] = if has_chosen { &["chosen", "Lora"] } else { &["Lora"] };
     d.families.insert(FontFamily::Name("text".into()), family(writing));
     d.families.insert(FontFamily::Name("italic".into()), family(&["Lora Italic", "Lora"]));
@@ -116,6 +120,20 @@ pub fn definitions(chosen: Option<FontData>) -> FontDefinitions {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn key_signs_can_be_drawn() {
+        let ctx = Context::default();
+        ctx.set_fonts(definitions(None));
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            for font in [FontId::proportional(14.0), text(14.0), italic(14.0)] {
+                for c in "⌘⇧⌥⌃↩⌫⇥⎋←→↑↓".chars() {
+                    assert!(ui.fonts_mut(|f| f.has_glyph(&font, c)), "{c} in {font:?}");
+                }
+            }
+        });
+        out.textures_delta.clear();
+    }
 
     #[test]
     fn broken_fonts_are_refused() {
