@@ -798,7 +798,7 @@ fn nothing_random_crashes_it() {
                 if p.x > 10.0 && p.x < 1230.0 && p.y > 60.0 && p.y < 795.0 { p } else { any }
             };
             let (p, q) = (spot(), spot());
-            let what = roll(14);
+            let what = roll(15);
             let trace = format!("seed {seed}, step {step}, action {what}, {p:?} to {q:?}");
             let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match what {
                 0 | 1 => click(&mut h, p),
@@ -816,6 +816,12 @@ fn nothing_random_crashes_it() {
                     }
                 }
                 7 | 8 => typed(&mut h, ["Hm. ", "é", "the ", "Two. Three."][roll(4) as usize]),
+                14 => {
+                    use egui::{MouseWheelSource::Wheel, MouseWheelUnit::Line, TouchPhase::Move};
+                    let (delta, modifiers) = (vec2(0.0, roll(9) as f32 - 4.0), Modifiers::NONE);
+                    h.event(Event::PointerMoved(p));
+                    h.event(Event::MouseWheel { unit: Line, delta, phase: Move, source: Wheel, modifiers });
+                }
                 9 => h.event(Event::Paste("A b. C d.\n\nE f.".into())),
                 10 | 11 => {
                     let k =
@@ -993,4 +999,44 @@ fn a_file_is_worked_in_like_a_project() {
     assert!(!file.exists());
     assert!(store.list().len() == 1 && store.load("a").unwrap().nodes[&1].text.ends_with("Five."));
     assert!(read(&moved).nodes[&1].text.ends_with("Four."));
+}
+
+#[test]
+fn the_wheel_zooms_and_fingers_move() {
+    use egui::{MouseWheelSource as By, MouseWheelUnit as Unit, TouchPhase};
+    let (mut h, _) = with(fan());
+    settle(&mut h);
+    let at = h.state().canvas.card_rect(&h.state().doc, 3).center();
+    h.event(Event::PointerMoved(at));
+    h.run_steps(2);
+    // How much closer it got, and how far what was under the pointer moved.
+    let turn = |h: &mut Harness<'_, App>, unit, source, delta, modifiers| {
+        let (zoom, under) = (h.state().canvas.zoom, h.state().canvas.to_world(at));
+        for phase in [TouchPhase::Start, TouchPhase::Move, TouchPhase::End] {
+            if source == By::Trackpad || phase == TouchPhase::Move {
+                let delta = if phase == TouchPhase::Move { delta } else { vec2(0.0, 0.0) };
+                h.event(Event::MouseWheel { unit, delta, phase, source, modifiers });
+                h.step();
+            }
+        }
+        settle(h);
+        (h.state().canvas.zoom / zoom, h.state().canvas.to_screen(under) - at)
+    };
+    let none = Modifiers::NONE;
+    let still = |v: egui::Vec2| v.length() < 0.5;
+    let (closer, moved) = turn(&mut h, Unit::Line, By::Wheel, vec2(0.0, 1.0), none);
+    assert!((closer - 1.16).abs() < 0.01 && still(moved), "{closer} {moved:?}");
+    let (closer, moved) = turn(&mut h, Unit::Line, By::Unknown, vec2(0.0, -1.0), none);
+    assert!((closer - 0.86).abs() < 0.01 && still(moved), "{closer} {moved:?}");
+    // Fingers on a trackpad move it, and so does Shift with the wheel.
+    let (closer, moved) = turn(&mut h, Unit::Point, By::Trackpad, vec2(12.0, 30.0), none);
+    assert!(closer == 1.0 && still(moved - vec2(12.0, 30.0)), "{closer} {moved:?}");
+    let (closer, moved) = turn(&mut h, Unit::Line, By::Wheel, vec2(0.0, 1.0), Modifiers::SHIFT);
+    assert!(closer == 1.0 && moved.x > 10.0 && moved.y.abs() < 0.5, "{closer} {moved:?}");
+    // A Mac makes little of a slow notch and a lot of a fast one.
+    h.ctx.set_os(egui::os::OperatingSystem::Mac);
+    let (closer, _) = turn(&mut h, Unit::Line, By::Wheel, vec2(0.0, 0.1), none);
+    assert!((closer - 1.16).abs() < 0.01, "{closer}");
+    let (closer, _) = turn(&mut h, Unit::Line, By::Wheel, vec2(0.0, -40.0), none);
+    assert!((closer - 0.64).abs() < 0.01, "{closer}");
 }

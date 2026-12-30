@@ -8,8 +8,8 @@ use crate::review::{self, Sheet};
 use crate::theme::{CARD_HUES, alpha, mix, paint_grain};
 use egui::text::{CCursor, CCursorRange};
 use egui::{
-    Align2, Color32, Context, CursorIcon, Event, Key, Modifiers, PointerButton, Pos2, Rect, Sense, Shape, Stroke,
-    StrokeKind, Ui, Vec2, pos2, vec2,
+    Align2, Color32, Context, CursorIcon, Event, Key, Modifiers, MouseWheelSource, MouseWheelUnit, PointerButton, Pos2,
+    Rect, Sense, Shape, Stroke, StrokeKind, Ui, Vec2, pos2, vec2,
 };
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
@@ -30,6 +30,10 @@ pub struct State {
     /// The current card has not been changed since it was opened.
     untouched: bool,
     linking: Option<Id>,
+    /// Zoom that the mouse wheel still has to do, as a power of e.
+    zooming: f32,
+    /// The last scroll came from a mouse wheel, not from fingers.
+    wheel: bool,
     /// Empty cards linked by hand. They wait for their words.
     placed: BTreeSet<Id>,
     /// Close the open card once this frame is drawn.
@@ -64,6 +68,8 @@ impl Default for State {
             focus: None,
             untouched: true,
             linking: None,
+            zooming: 0.0,
+            wheel: false,
             placed: BTreeSet::new(),
             leave: false,
             dropped: false,
@@ -264,6 +270,29 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     }
 }
 
+/// Takes in what the mouse wheel did. Each notch is a clear step, however
+/// little or much the system makes of it.
+fn turn_wheel(c: &mut State, ui: &Ui) {
+    const NOTCH: f32 = 0.15;
+    // A Mac calls a slow notch a tenth of a line. Elsewhere, small steps are
+    // from wheels that turn smoothly.
+    let least = if ui.ctx().os().is_mac() { 1.0 } else { 0.0 };
+    ui.input(|i| {
+        for e in &i.events {
+            let Event::MouseWheel { unit, delta, source, modifiers, .. } = e else { continue };
+            c.wheel = match source {
+                MouseWheelSource::Wheel => true,
+                MouseWheelSource::Trackpad | MouseWheelSource::Momentum => false,
+                MouseWheelSource::Unknown => *unit != MouseWheelUnit::Point,
+            };
+            // With Command it zooms already, and with Shift it goes sideways.
+            if c.wheel && delta.y != 0.0 && !modifiers.command && !modifiers.shift {
+                c.zooming += delta.y.signum() * delta.y.abs().clamp(least, 3.0) * NOTCH;
+            }
+        }
+    });
+}
+
 fn navigate(app: &mut App, ui: &Ui, bg: &egui::Response) {
     if bg.drag_started_by(PointerButton::Primary)
         && let Some(from) = ui.input(|i| i.pointer.press_origin())
@@ -294,7 +323,20 @@ fn navigate(app: &mut App, ui: &Ui, bg: &egui::Response) {
         c.glide = None;
     }
     if ui.rect_contains_pointer(c.rect) {
-        let (scroll, zoom, at) = ui.input(|i| (i.smooth_scroll_delta(), i.zoom_delta(), i.pointer.hover_pos()));
+        let (mut scroll, mut zoom, at) = ui.input(|i| (i.smooth_scroll_delta(), i.zoom_delta(), i.pointer.hover_pos()));
+        turn_wheel(c, ui);
+        if c.wheel {
+            // Only sideways is left to move by: Shift, or a wheel that tilts.
+            scroll.y = 0.0;
+        }
+        if c.zooming != 0.0 {
+            let dt = ui.input(|i| i.stable_dt).min(0.05);
+            let part = if app.settings.motion && c.zooming.abs() > 0.004 { 1.0 - (-18.0 * dt).exp() } else { 1.0 };
+            let step = c.zooming * part;
+            c.zooming -= step;
+            zoom *= step.exp();
+            ui.ctx().request_repaint();
+        }
         if zoom != 1.0
             && let Some(at) = at
         {
@@ -307,6 +349,8 @@ fn navigate(app: &mut App, ui: &Ui, bg: &egui::Response) {
             c.pan += scroll;
             c.glide = None;
         }
+    } else {
+        c.zooming = 0.0;
     }
 }
 
