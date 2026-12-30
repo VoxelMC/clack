@@ -208,7 +208,7 @@ impl State {
         self.linking = None;
     }
 
-    fn height(&self, id: Id) -> f32 {
+    pub fn height(&self, id: Id) -> f32 {
         self.heights.get(&id).copied().unwrap_or(80.0)
     }
 }
@@ -255,7 +255,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     measure(app, ui);
     let sheets = sheets(app, ui.ctx());
     app.canvas.sheet_heights = sheets.iter().map(|s| (s.root, s.rect.height() / app.canvas.zoom)).collect();
-    links(app, ui);
+    links(app, ui, &sheets);
     bars(app, ui, &sheets);
     review::show(app, ui, &sheets);
     cards(app, ui, &sheets);
@@ -733,9 +733,67 @@ fn curve(a: Pos2, b: Pos2) -> [Pos2; 4] {
     [a, a + vec2(0.0, bend), b - vec2(0.0, bend), b]
 }
 
-fn wire(ui: &Ui, pts: [Pos2; 4], stroke: Stroke) {
-    ui.painter().add(egui::epaint::CubicBezierShape::from_points_stroke(pts, false, Color32::TRANSPARENT, stroke));
-    let tip = pts[3];
+fn along(c: &[Pos2; 4], t: f32) -> Pos2 {
+    let u = 1.0 - t;
+    let k = [u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t];
+    c.iter().zip(k).fold(Pos2::ZERO, |p, (c, k)| p + c.to_vec2() * k)
+}
+
+/// Every so often along a link, close enough together to find cards by.
+fn steps(path: &[[Pos2; 4]]) -> impl Iterator<Item = Pos2> + '_ {
+    path.iter().flat_map(|c| (1..20).map(|i| along(c, i as f32 / 20.0)))
+}
+
+/// The way from the bottom of one card to the top of another. When cards in
+/// between would hide it, it goes down beside them, on the nearer clear side.
+fn route(a: Pos2, b: Pos2, cards: &[Rect], z: f32) -> Vec<[Pos2; 4]> {
+    // Brushing past a corner is fine.
+    const HIDDEN: usize = 3;
+    let straight = vec![curve(a, b)];
+    let hidden = |path: &[[Pos2; 4]]| steps(path).filter(|p| cards.iter().any(|r| r.contains(*p))).count();
+    let mut best = (hidden(&straight), straight);
+    if b.y <= a.y || best.0 < HIDDEN {
+        return best.1;
+    }
+    let mut way = best.1.clone();
+    let mut dodge = BTreeSet::new();
+    for _ in 0..4 {
+        for p in steps(&way) {
+            dodge.extend((0..cards.len()).filter(|&i| cards[i].contains(p)));
+        }
+        let all = dodge.iter().fold(Rect::NOTHING, |all, &i| all.union(cards[i]));
+        // Going around more cards takes it further out, so that two links
+        // beside the same card stay apart.
+        let gap = (16.0 + 7.0 * (dodge.len() - 1).min(3) as f32) * z;
+        let (top, bottom) = (all.top().clamp(a.y, b.y), all.bottom().clamp(a.y, b.y));
+        let ease = |a: Pos2, b: Pos2| {
+            let bend = vec2(0.0, (b.y - a.y) * 0.5);
+            [a, a + bend, b - bend, b]
+        };
+        let beside = |x: f32| {
+            let (p, q) = (pos2(x, top), pos2(x, bottom));
+            let path = vec![ease(a, p), [p, p.lerp(q, 1.0 / 3.0), p.lerp(q, 2.0 / 3.0), q], ease(q, b)];
+            (hidden(&path), (x - a.x).abs() + (x - b.x).abs(), path)
+        };
+        let (right, left) = (beside(all.right() + gap), beside(all.left() - gap));
+        // A little in favour of the right, so that it doesn't flicker between.
+        let (n, _, path) = if (left.0, left.1 + 2.0) < (right.0, right.1) { left } else { right };
+        way = path.clone();
+        if n < best.0 {
+            best = (n, path);
+        }
+        if n < HIDDEN {
+            break;
+        }
+    }
+    best.1
+}
+
+fn wire(ui: &Ui, path: &[[Pos2; 4]], stroke: Stroke) {
+    for &c in path {
+        ui.painter().add(egui::epaint::CubicBezierShape::from_points_stroke(c, false, Color32::TRANSPARENT, stroke));
+    }
+    let Some(tip) = path.last().map(|c| c[3]) else { return };
     let s = 4.0 + stroke.width;
     ui.painter().add(Shape::convex_polygon(
         vec![tip, tip + vec2(-s, -s * 1.3), tip + vec2(s, -s * 1.3)],
@@ -744,10 +802,12 @@ fn wire(ui: &Ui, pts: [Pos2; 4], stroke: Stroke) {
     ));
 }
 
-fn links(app: &mut App, ui: &mut Ui) {
+fn links(app: &mut App, ui: &mut Ui, sheets: &[Sheet]) {
     let mut cut = None;
     let th = app.theme.clone();
     let pointer = ui.input(|i| i.pointer.hover_pos());
+    let cards = app.doc.nodes.keys().filter(|id| !app.doc.clicked.contains(id)).map(|id| (*id, drawn_rect(app, *id)));
+    let solid: Vec<(Id, Rect)> = cards.chain(sheets.iter().map(|s| (s.root, s.rect))).collect();
     for &(a, b) in &app.doc.links {
         let (Some(_), Some(_)) = (app.doc.nodes.get(&a), app.doc.nodes.get(&b)) else { continue };
         if app.doc.clicked.contains(&a) {
@@ -757,15 +817,16 @@ fn links(app: &mut App, ui: &mut Ui) {
             crate::theme::mix(th.outline, th.text, if th.dark { 0.6 } else { 0.0 }),
             0.75 * app.flight(a).0.min(app.flight(b).0),
         );
-        let pts = curve(drawn_rect(app, a).center_bottom(), drawn_rect(app, b).center_top());
-        if !Rect::from_points(&pts).expand(8.0).intersects(app.canvas.rect) {
+        let (from, to) = (drawn_rect(app, a).center_bottom(), drawn_rect(app, b).center_top());
+        let near = Rect::from_two_pos(from, to).expand2(vec2(app.doc.width * app.canvas.zoom * 2.0, 60.0));
+        if !near.intersects(app.canvas.rect) {
             continue;
         }
-        wire(ui, pts, Stroke::new(1.4, color));
-        let mid = pos2(
-            (pts[0].x + 3.0 * pts[1].x + 3.0 * pts[2].x + pts[3].x) / 8.0,
-            (pts[0].y + 3.0 * pts[1].y + 3.0 * pts[2].y + pts[3].y) / 8.0,
-        );
+        let around: Vec<Rect> =
+            solid.iter().filter(|(id, r)| *id != a && *id != b && r.intersects(near)).map(|(_, r)| *r).collect();
+        let path = route(from, to, &around, app.canvas.zoom);
+        wire(ui, &path, Stroke::new(1.4, color));
+        let mid = along(&path[path.len() / 2], 0.5);
         let r = ui.interact(
             Rect::from_center_size(mid, Vec2::splat(20.0)),
             ui.scope_id().with(("link", a, b)),
@@ -1305,7 +1366,7 @@ fn cards(app: &mut App, ui: &mut Ui, sheets: &[Sheet]) {
             if let Some(q) = c.interact_pointer_pos().or(pointer) {
                 if c.dragged_by(PointerButton::Primary) {
                     let end = target.map_or(q, |t| app.canvas.card_rect(&app.doc, t).center_top());
-                    wire(ui, curve(r.center_bottom(), end), Stroke::new(2.0, th.accent));
+                    wire(ui, &[curve(r.center_bottom(), end)], Stroke::new(2.0, th.accent));
                 }
                 if c.drag_stopped_by(PointerButton::Primary) {
                     let blocked = target.is_none() && sheets.iter().any(|s| s.rect.contains(q));
@@ -1658,5 +1719,42 @@ fn marquee(app: &mut App, ui: &Ui, bg: &egui::Response) {
     app.canvas.selected = app.doc.nodes.keys().copied().filter(caught).chain(keep).collect();
     if bg.drag_stopped() || !ui.input(|i| i.pointer.any_down()) {
         app.canvas.marquee = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn card(x: f32, y: f32) -> Rect {
+        Rect::from_min_size(pos2(x, y), vec2(280.0, 50.0))
+    }
+
+    fn clear(path: &[[Pos2; 4]], cards: &[Rect]) -> bool {
+        steps(path).all(|p| cards.iter().all(|r| !r.contains(p)))
+    }
+
+    #[test]
+    fn links_go_around_cards() {
+        // One under another, as Tidy leaves them.
+        let c: Vec<Rect> = (0..5).map(|i| card(0.0, i as f32 * 84.0)).collect();
+        let go = |a: usize, b: usize, more: &[Rect]| {
+            let rest: Vec<Rect> =
+                (0..5).filter(|i| *i != a && *i != b).map(|i| c[i]).chain(more.iter().copied()).collect();
+            let path = route(c[a].center_bottom(), c[b].center_top(), &rest, 1.0);
+            assert!(clear(&path, &rest), "{a} to {b}: {path:?}");
+            assert_eq!((path[0][0], path.last().unwrap()[3]), (c[a].center_bottom(), c[b].center_top()));
+            path
+        };
+        // Nothing in the way, so nothing changes.
+        assert_eq!(go(0, 1, &[]).len(), 1);
+        // Further out for more cards, so these two can be told apart.
+        let (one, two) = (go(0, 2, &[]), go(0, 3, &[]));
+        assert!(one[1][0].x > 280.0 && two[1][0].x > one[1][0].x + 5.0);
+        // The other side when that one is taken.
+        assert!(go(0, 2, &[card(290.0, 84.0)])[1][0].x < 0.0);
+        // Out past the neighbours when both are.
+        go(0, 2, &[card(290.0, 84.0), card(-290.0, 84.0)]);
+        go(0, 4, &[card(324.0, 100.0)]);
     }
 }

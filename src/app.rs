@@ -890,18 +890,72 @@ impl App {
             }
         }
         if hit(cmd, Key::L) {
-            self.tidy();
+            self.tidy(&ctx);
         }
         if hit(cmd, Key::Num9) {
             self.canvas.fit = true;
         }
     }
 
-    fn tidy(&mut self) {
+    /// Lines everything up in columns. It all glides there.
+    fn tidy(&mut self, ctx: &Context) {
+        note("Tidy");
         self.checkpoint();
+        // From where things are drawn, in case some are still on their way.
+        let zoom = self.canvas.zoom;
+        let from = self.places(ctx, |app, id| app.flight(id).1 / zoom);
+        // The view stays as it is, and so does the card or paragraph in hand,
+        // or else the one nearest the middle, so nobody loses their place.
+        let view = self.canvas.rect;
+        let seen = |id: &Id| {
+            let at = self.canvas.to_screen(from[id]);
+            Rect::from_min_size(at, vec2(self.doc.width, self.canvas.height(*id)) * zoom)
+        };
+        let shown = |id: &Id| self.doc.nodes.contains_key(id) && seen(id).intersects(view);
+        let far = |id: &Id| seen(id).distance_to_pos(view.center());
+        let near = self.doc.nodes.keys().copied().filter(shown).min_by(|a, b| far(a).total_cmp(&far(b)));
+        let anchor = self.canvas.here().filter(shown).or(near);
+
         let heights = self.canvas.heights.clone();
         self.doc.tidy(&|id| heights.get(&id).copied().unwrap_or(80.0));
-        self.canvas.fit = true;
+        self.touch();
+        let mut to = self.places(ctx, |_, _| Vec2::ZERO);
+        if let Some(id) = anchor {
+            let by = [from[&id][0] - to[&id][0], from[&id][1] - to[&id][1]];
+            for p in self.doc.nodes.values_mut().map(|n| &mut n.pos).chain(to.values_mut()) {
+                *p = [p[0] + by[0], p[1] + by[1]];
+            }
+            self.touch();
+        }
+
+        self.flights.clear();
+        self.now = ctx.input(|i| i.time);
+        if self.settings.motion {
+            for (id, n) in &self.doc.nodes {
+                let by = [from[id][0] - to[id][0], from[id][1] - to[id][1]];
+                if by[0].abs().max(by[1].abs()) > 0.01 {
+                    let from = [n.pos[0] + by[0], n.pos[1] + by[1]];
+                    self.flights.insert(*id, Flight { start: self.now, from, turn: false });
+                }
+            }
+        }
+        ctx.request_repaint();
+    }
+
+    /// The top left of every card, or of the clicked paragraph it is in.
+    fn places(&mut self, ctx: &Context, off: impl Fn(&App, Id) -> Vec2) -> HashMap<Id, [f32; 2]> {
+        let mut all: HashMap<Id, [f32; 2]> = self.doc.nodes.iter().map(|(id, n)| (*id, n.pos)).collect();
+        for g in self.groups().iter().filter(|g| self.doc.is_clicked(g)) {
+            if let Some(s) = crate::review::lay(self, ctx, g, 0) {
+                let at = self.canvas.to_world(s.rect.min + off(self, s.root) * self.canvas.zoom);
+                all.extend(g.nodes.iter().map(|id| (*id, at)));
+            }
+        }
+        for (id, p) in all.iter_mut().filter(|(id, _)| !self.doc.clicked.contains(id)) {
+            let by = off(self, *id);
+            *p = [p[0] + by.x, p[1] + by.y];
+        }
+        all
     }
 
     fn top_bar(&mut self, ui: &mut Ui) {
@@ -1118,7 +1172,7 @@ impl App {
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.button("Tidy").on_hover_text("Line the paragraphs up in columns").clicked() {
-                    self.tidy();
+                    self.tidy(&ctx);
                 }
                 if ui.button("Show all").clicked() {
                     self.canvas.fit = true;
@@ -1252,7 +1306,7 @@ impl App {
                     ui.end_row();
                 }
             });
-            changed |= ui.checkbox(&mut s.motion, "Animate click and clack").changed();
+            changed |= ui.checkbox(&mut s.motion, "Animate click, clack and tidy").changed();
             self.settings_dirty |= changed;
         });
         self.show_look = open;

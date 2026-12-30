@@ -1143,3 +1143,111 @@ fn panels_close_with_a_cross() {
     h.run_steps(3);
     assert_eq!(h.output().platform_output.cursor_icon, egui::CursorIcon::PointingHand);
 }
+
+#[test]
+fn tidy_glides_and_leaves_the_view_alone() {
+    let mut d = fan();
+    // Knocked about, with a paragraph far off to the side.
+    for (id, by) in [(2, [90.0, 260.0]), (3, [-210.0, 70.0]), (4, [40.0, -90.0]), (6, [260.0, 300.0])] {
+        let p = &mut d.nodes.get_mut(&id).unwrap().pos;
+        *p = [p[0] + by[0], p[1] + by[1]];
+    }
+    let (mut h, _) = with(d);
+    settle(&mut h);
+    let look = |h: &Harness<'_, App>| (h.state().canvas.zoom, h.state().canvas.pan);
+    let place = |h: &Harness<'_, App>, id: u64| h.state().doc.nodes[&id].pos;
+    // Closer in than showing everything.
+    h.state_mut().canvas.zoom = 0.9;
+    let card = h.state().canvas.card_rect(&h.state().doc, 3).center();
+    let middle = h.state().canvas.rect.center();
+    h.state_mut().canvas.pan += middle - card;
+    h.run_steps(3);
+    let (view, was) = (look(&h), h.state().doc.clone());
+    shot(&mut h, "tidy-before");
+    h.get_by_label("Tidy").click();
+    h.run_steps(2);
+    // On the way: still about where they were, not there already.
+    let off = h.state().flight(2).1.length();
+    assert!(off > 20.0, "{off}");
+    h.run_steps(4);
+    shot(&mut h, "tidy-going");
+    let later = h.state().flight(2).1.length();
+    assert!(later < off && later > 0.0, "{off} {later}");
+    settle(&mut h);
+    shot(&mut h, "tidy-after");
+    assert_eq!(h.state().flight(2).1, egui::Vec2::ZERO);
+    assert_eq!(look(&h), view);
+    // What was in the middle has not moved, and the rest lined up around it.
+    let near = |a: [f32; 2], b: [f32; 2]| (a[0] - b[0]).abs() < 0.1 && (a[1] - b[1]).abs() < 0.1;
+    assert!(near(place(&h, 3), was.nodes[&3].pos));
+    assert!(!near(place(&h, 2), was.nodes[&2].pos));
+    boxes(&mut h);
+    // Tidying what is tidy does nothing.
+    let tidied = h.state().doc.nodes.clone();
+    key(&mut h, Modifiers::COMMAND, Key::L);
+    settle(&mut h);
+    assert!(tidied.iter().all(|(id, n)| near(place(&h, *id), n.pos)));
+    key(&mut h, Modifiers::COMMAND, Key::Z);
+    key(&mut h, Modifiers::COMMAND, Key::Z);
+    assert_eq!(h.state().doc.nodes, was.nodes);
+
+    // A clicked paragraph sets off from where it is, and one in hand stays.
+    h.get_by_label("Show all").click();
+    settle(&mut h);
+    shot(&mut h, "tidy-all");
+    h.get_by_label("Click paragraph 1").click();
+    settle(&mut h);
+    let view = look(&h);
+    let sheet = h.state().sentence_rects[&1].left_top();
+    let far = h.state().canvas.card_rect(&h.state().doc, 7).left_top();
+    key(&mut h, Modifiers::COMMAND, Key::L);
+    settle(&mut h);
+    assert_eq!(look(&h), view);
+    assert!(h.state().sentence_rects[&1].left_top().distance(sheet) < 0.5);
+    assert!(h.state().canvas.card_rect(&h.state().doc, 7).left_top().distance(far) > 5.0);
+    key(&mut h, Modifiers::COMMAND, Key::Z);
+    settle(&mut h);
+    let card = h.state().canvas.card_rect(&h.state().doc, 7).center();
+    click(&mut h, card);
+    key(&mut h, Modifiers::NONE, Key::Escape);
+    click(&mut h, card);
+    key(&mut h, Modifiers::NONE, Key::Escape);
+    assert_eq!(h.state().canvas.here(), Some(7));
+    let sheet = h.state().sentence_rects[&1].left_top();
+    h.get_by_label("Tidy").click();
+    h.step();
+    h.step();
+    let first = h.state().sentence_rects[&1].left_top();
+    settle(&mut h);
+    let end = h.state().sentence_rects[&1].left_top();
+    assert!(sheet.distance(end) > 5.0);
+    assert!(first.distance(sheet) < first.distance(end), "{sheet:?} {first:?} {end:?}");
+
+    // Without animation it is just there.
+    key(&mut h, Modifiers::COMMAND, Key::Z);
+    h.state_mut().settings.motion = false;
+    h.get_by_label("Tidy").click();
+    h.run_steps(2);
+    assert_eq!(h.state().flight(6).1, egui::Vec2::ZERO);
+}
+
+#[test]
+fn a_link_shows_beside_the_card_in_between() {
+    let mut d = Doc::new("Skip");
+    let ids = d.import("First of all. Then this comes next. After that, a third. Last of all.", [0.0, 0.0], 6);
+    d.link(ids[0], ids[2]);
+    d.link(ids[0], ids[3]);
+    d.tidy(&|_| 50.0);
+    let (mut h, _) = with(d);
+    settle(&mut h);
+    shot(&mut h, "around");
+    // The middle of the link is out in the open, where it can be cut.
+    let r = h.state().canvas.card_rect(&h.state().doc, ids[1]);
+    let at = r.right_center() + vec2(16.0, 0.0) * h.state().canvas.zoom;
+    h.event(Event::PointerMoved(at));
+    h.run_steps(3);
+    shot(&mut h, "around-hover");
+    click(&mut h, at);
+    assert!(!h.state().doc.links.contains(&(ids[0], ids[2])));
+    assert_eq!(h.state().doc.links.len(), 4);
+}
