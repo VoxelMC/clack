@@ -77,16 +77,17 @@ fn swish(out: &mut [f32], at: f32, secs: f32, gain: f32, hz: (f32, f32), mut see
     let (mut low, mut band, mut flutter, mut aim) = (0.0, 0.0, 0.5, 0.5);
     for (i, s) in out.iter_mut().skip(start).take(len).enumerate() {
         let t = i as f32 / len as f32;
-        if i % 120 == 0 {
-            aim = 0.65 + 0.35 * hiss(&mut seed);
+        if i % 70 == 0 {
+            // Mostly faint, with a crinkle now and then.
+            aim = 0.3 + 1.1 * hiss(&mut seed).powi(4);
         }
-        flutter += (aim - flutter) * 0.02;
+        flutter += (aim - flutter) * 0.035;
         // Only the noise around one pitch gets through.
         let f = 2.0 * (std::f32::consts::PI * (hz.0 + (hz.1 - hz.0) * t) / RATE as f32).sin();
         low += f * band;
-        band += f * (hiss(&mut seed) - low - 0.9 * band);
+        band += f * (hiss(&mut seed) - low - 1.3 * band);
         // Quick to start, slower to go.
-        let swell = (t / 0.25).min(1.0) * (1.0 - t).powi(2);
+        let swell = (t / 0.35).min(1.0) * (1.0 - t).powi(2);
         *s += band * swell * flutter * gain;
     }
 }
@@ -141,11 +142,11 @@ pub fn samples(sound: Sound) -> Vec<f32> {
         Sound::File => {
             for (i, at) in [0.0, 0.065, 0.125, 0.18].into_iter().enumerate() {
                 let up = i as f32 * 260.0;
-                let gain = 0.62 + 0.06 * i as f32;
-                swish(&mut out, at, 0.105, gain, (1700.0 + up, 3900.0 + up), 0x2545_F491 + i as u32 * 7919);
+                let gain = 0.62 + 0.05 * i as f32;
+                swish(&mut out, at, 0.105, gain, (2300.0 + up, 4700.0 + up), 0x2545_F491 + i as u32 * 7919);
             }
-            knock(&mut out, 0.29, 0.34, &[(210.0, 0.7, 0.020), (390.0, 0.4, 0.012)], 1.0, 0.007);
-            knock(&mut out, 0.345, 0.17, &[(240.0, 0.7, 0.016), (430.0, 0.4, 0.010)], 1.0, 0.005);
+            knock(&mut out, 0.29, 0.13, &[(210.0, 0.4, 0.014), (390.0, 0.2, 0.008)], 1.0, 0.008);
+            knock(&mut out, 0.345, 0.07, &[(240.0, 0.4, 0.011), (430.0, 0.2, 0.007)], 1.0, 0.006);
         }
     }
     let n = out.len();
@@ -173,11 +174,11 @@ mod tests {
             assert!((0.05..1.0).contains(&peak), "{s:?} {peak}");
             assert!(x.last().unwrap().abs() < 0.01 && x[0].abs() < 0.01);
         }
-        // Soft paper: no louder than a clack, and still going when that is over.
+        // Soft paper: far quieter than a clack, and still going when that is over.
         let loud = |s: &[f32]| s.iter().fold(0.0f32, |a, b| a.max(b.abs()));
         let file = samples(Sound::File);
-        assert!(loud(&file) <= loud(&samples(Sound::Clack)));
-        assert!(loud(&file[RATE as usize / 4..]) > 0.05);
+        assert!(loud(&file) < 0.5 * loud(&samples(Sound::Clack)));
+        assert!(loud(&file[RATE as usize / 4..]) > 0.03);
         assert!(pitch(&samples(Sound::Click)) > 1.3 * pitch(&samples(Sound::Clack)));
     }
 }
