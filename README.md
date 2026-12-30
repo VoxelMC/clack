@@ -39,7 +39,9 @@ Everything stays on your computer and saves as you type. Each piece is a JSON fi
 
 Deleted pieces move to a `deleted` folder beside it.
 
-To back a piece up, move it to another computer or share it, choose **Save a copy…** from the title menu (⌘S). You get one `.clck` file with everything in it: cards, links, marks and the Shelf. **Open a file…** (⌘O) adds one to your writing as a new piece and leaves the file as it was.
+Clack keeps everything you write by itself. To have a piece as a file of your own, press ⌘S and choose where. You get one `.clck` file with everything in it: cards, links, marks and the Shelf. From then on, changes save to that file by themselves, and ⌘S saves right away without asking. **Open a file…** (⌘O) opens one to work in, and changes go back to it. **Save as…** (⇧⌘S) carries on in a new file and leaves the old one as it was.
+
+If the file is moved, or something else changes it, Clack leaves it alone, tells you, and keeps your work until you choose where to save it.
 
 ## If it crashes
 

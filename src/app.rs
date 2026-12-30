@@ -5,7 +5,7 @@ use crate::audio::{Audio, Sound};
 use crate::crash::{self, note};
 use crate::fonts::{self, Fonts};
 use crate::model::{Doc, Group, Id, Mark, Node};
-use crate::store::{self, Settings, Store};
+use crate::store::{Settings, Store, Sync};
 use crate::theme::{self, Theme, alpha};
 use crate::{canvas, review};
 use egui::text::{LayoutJob, TextFormat};
@@ -14,6 +14,7 @@ use egui::{
 };
 use std::collections::{BTreeSet, HashMap};
 use std::ops::Range;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::mpsc;
 use std::time::Duration;
@@ -38,7 +39,6 @@ pub struct App {
     pub sentence_rects: HashMap<Id, Rect>,
     flights: HashMap<Id, Flight>,
     now: f64,
-    /// Set while everything is clicking (true) or clacking (false).
     /// Went back to writing. Done paragraphs stay together, so what is on the
     /// canvas can't always tell.
     writing: bool,
@@ -49,6 +49,11 @@ pub struct App {
     dirty_at: Option<f64>,
     settings_dirty: bool,
     saver: Saver,
+    /// The `.clck` file this piece belongs to, and how that is going.
+    file: Option<PathBuf>,
+    sync: Sync,
+    /// Say so once the file is saved.
+    tell: bool,
     toast: Option<Toast>,
     show_shelf: bool,
     show_look: bool,
@@ -88,7 +93,13 @@ struct Toast {
 /// Writes files on another thread, in order, so saving never drops a frame.
 struct Saver {
     send: mpsc::Sender<Job>,
-    errors: mpsc::Receiver<String>,
+    news: mpsc::Receiver<News>,
+}
+
+enum News {
+    Failed(String),
+    /// How saving a piece to its file went.
+    File(String, Sync),
 }
 
 enum Job {
@@ -98,13 +109,19 @@ enum Job {
 }
 
 impl Saver {
-    fn start(store: Store) -> Self {
+    fn start(ctx: Context, store: Store) -> Self {
         let (send, recv) = mpsc::channel();
-        let (err, errors) = mpsc::channel();
+        let (tell, news) = mpsc::channel();
         std::thread::spawn(move || {
             while let Ok(job) = recv.recv() {
                 let result = match job {
-                    Job::Doc(name, doc) => store.save(&name, &doc),
+                    Job::Doc(name, doc) => {
+                        let result = store.save(&name, &doc);
+                        let sync = store.sync(&name, &doc);
+                        let _ = tell.send(News::File(name, sync));
+                        ctx.request_repaint();
+                        result
+                    }
                     Job::Settings(s) => store.save_settings(&s),
                     Job::Flush(done) => {
                         let _ = done.send(());
@@ -112,11 +129,11 @@ impl Saver {
                     }
                 };
                 if let Err(e) = result {
-                    let _ = err.send(e.to_string());
+                    let _ = tell.send(News::Failed(e.to_string()));
                 }
             }
         });
-        Self { send, errors }
+        Self { send, news }
     }
 
     fn flush(&self) {
@@ -168,12 +185,16 @@ impl App {
             .last_doc
             .iter()
             .chain(pieces.iter().map(|p| &p.0))
-            .find_map(|n| store.load(n).ok().map(|d| (n.clone(), d)));
+            .find_map(|n| store.open(n).ok().map(|d| (n.clone(), d)));
         let first_run = pieces.is_empty();
-        let (name, doc) =
-            opened.unwrap_or_else(|| (store.fresh_name(), if first_run { welcome() } else { Doc::new("Untitled") }));
-        Self {
-            saver: Saver::start(store.clone()),
+        let (name, (doc, sync)) = opened.unwrap_or_else(|| {
+            (store.fresh_name(), (if first_run { welcome() } else { Doc::new("Untitled") }, Sync::Alone))
+        });
+        let mut app = Self {
+            saver: Saver::start(ctx.clone(), store.clone()),
+            file: store.file_of(&name),
+            sync: Sync::Alone,
+            tell: false,
             grain: theme::grain_texture(ctx),
             fonts: Fonts::start(ctx),
             canvas: canvas::State::default(),
@@ -202,7 +223,9 @@ impl App {
             themes,
             audio,
             pieces,
-        }
+        };
+        app.opened(ctx, sync);
+        app
     }
 
     // ---- shared helpers -------------------------------------------------
@@ -608,11 +631,64 @@ impl App {
             None if self.settings_dirty && !ctx.input(|i| i.pointer.any_down()) => self.save_now(),
             None => {}
         }
-        if let Ok(e) = self.saver.errors.try_recv() {
-            // Keep trying: the work on screen is the only copy.
-            self.dirty_at = Some(now + 5.0);
-            self.say(ctx, format!("Couldn't save: {e}"), false);
+        while let Ok(news) = self.saver.news.try_recv() {
+            match news {
+                News::Failed(e) => {
+                    // Keep trying: the work on screen is the only copy.
+                    self.dirty_at = Some(now + 5.0);
+                    self.say(ctx, format!("Couldn't save: {e}"), false);
+                }
+                News::File(name, sync) if name == self.name => {
+                    let tell = std::mem::take(&mut self.tell);
+                    if sync == Sync::Saved {
+                        if tell {
+                            self.say(ctx, format!("Saved {}", self.file_name()), false);
+                        }
+                    } else if sync != self.sync || tell {
+                        self.warn(ctx, &sync);
+                    }
+                    self.sync = sync;
+                }
+                News::File(..) => {}
+            }
         }
+    }
+
+    fn file_name(&self) -> String {
+        let name = self.file.as_ref().and_then(|p| p.file_name());
+        name.map_or_else(|| "the file".into(), |n| n.to_string_lossy().into_owned())
+    }
+
+    /// Says why the file isn't being saved to. The piece itself still is.
+    fn warn(&mut self, ctx: &Context, sync: &Sync) {
+        let (file, key) = (self.file_name(), keys(ctx, Modifiers::COMMAND, Key::S));
+        let what = match sync {
+            Sync::Alone | Sync::Saved => return,
+            Sync::Missing => format!("{file} has moved or been deleted"),
+            Sync::Changed => format!("Something else changed {file}, so it was left alone"),
+            Sync::Failed(e) => format!("Couldn't save to {file}: {e}"),
+        };
+        note("The file can't be saved to");
+        self.say(ctx, format!("{what}. Your work is safe in Clack. {key} picks where to save it."), false);
+        if let Some(t) = &mut self.toast {
+            t.until += 6.0;
+        }
+    }
+
+    /// After opening a piece: says anything there is to say about its file.
+    fn opened(&mut self, ctx: &Context, sync: Sync) {
+        self.file = self.store.file_of(&self.name);
+        if sync == Sync::Changed {
+            // Both versions are kept, so all is well from here on.
+            let what =
+                format!("{} was changed somewhere else too. Your version is beside it in the menu.", self.file_name());
+            self.say(ctx, what, false);
+            self.sync = Sync::Saved;
+        } else {
+            self.warn(ctx, &sync);
+            self.sync = sync;
+        }
+        self.tell = false;
     }
 
     fn open(&mut self, ctx: &Context, name: String, doc: Option<Doc>) {
@@ -620,8 +696,8 @@ impl App {
         self.canvas.stop_editing(&mut self.doc);
         self.save_now();
         self.saver.flush();
-        let doc = match doc.map_or_else(|| self.store.load(&name), Ok) {
-            Ok(d) => d,
+        let (doc, sync) = match doc.map_or_else(|| self.store.open(&name), |d| Ok((d, Sync::Alone))) {
+            Ok(found) => found,
             Err(e) => return self.say(ctx, format!("Couldn't open that one: {e}"), false),
         };
         self.doc = doc;
@@ -636,6 +712,7 @@ impl App {
         self.flights.clear();
         self.rev += 1;
         self.pieces = self.store.list();
+        self.opened(ctx, sync);
     }
 
     fn new_piece(&mut self, ctx: &Context) {
@@ -662,44 +739,73 @@ impl App {
         }
     }
 
-    /// Saves everything, not just the text: cards, links, marks and the shelf.
-    pub fn save_copy(&mut self, ctx: &Context, path: &std::path::Path) {
-        self.canvas.stop_editing(&mut self.doc);
-        note("Save a copy");
-        match store::save_file(path, &self.doc) {
-            Ok(()) => self.say(ctx, format!("Saved {}", path.file_name().unwrap_or_default().to_string_lossy()), false),
-            Err(e) => self.say(ctx, format!("Couldn't save a copy: {e}"), false),
+    /// Saves everything, not just the text, to a file: cards, links, marks and
+    /// the shelf. From then on the piece belongs to that file.
+    pub fn save_as(&mut self, ctx: &Context, path: &std::path::Path) {
+        note("Save as");
+        if matches!(self.doc.title.trim(), "" | "Untitled")
+            && let Some(stem) = path.file_stem()
+        {
+            self.doc.title = stem.to_string_lossy().into_owned();
+            self.touch();
+        }
+        self.save_now();
+        self.saver.flush();
+        match self.store.save_as(&self.name, path, &self.doc) {
+            Ok(()) => {
+                // Anything the saver said was about the file before this one.
+                while self.saver.news.try_recv().is_ok() {}
+                (self.file, self.sync, self.tell) = (Some(path.into()), Sync::Saved, false);
+                self.say(ctx, format!("Saved {}. Changes now save to it by themselves.", self.file_name()), false);
+            }
+            Err(e) => self.say(ctx, format!("Couldn't save there: {e}"), false),
         }
     }
 
-    /// Adds a saved file to your writing as a new piece. The file is not touched.
-    pub fn open_copy(&mut self, ctx: &Context, path: &std::path::Path) {
+    /// Opens a file to work in. Changes go back to it.
+    pub fn open_file(&mut self, ctx: &Context, path: &std::path::Path) {
         note("Open a file");
-        match store::read_file(path) {
-            Ok(doc) => {
-                let name = self.store.fresh_name();
-                self.open(ctx, name, Some(doc));
+        self.save_now();
+        self.saver.flush();
+        match self.store.take_in(path) {
+            Ok(name) => {
+                self.open(ctx, name, None);
                 self.canvas.fit = true;
-                self.touch();
-                self.say(ctx, "Added to your writing", false);
+                if self.toast.is_none() {
+                    self.say(ctx, format!("Opened {}", self.file_name()), false);
+                }
             }
-            Err(e) if e.kind() == std::io::ErrorKind::InvalidData || e.kind() == std::io::ErrorKind::UnexpectedEof => {
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::InvalidData | std::io::ErrorKind::UnexpectedEof) => {
                 self.say(ctx, "That isn't a Clack file, or it's damaged", false)
             }
             Err(e) => self.say(ctx, format!("Couldn't open that file: {e}"), false),
         }
     }
 
-    fn ask_save_copy(&mut self, ctx: &Context) {
-        let ask = rfd::FileDialog::new().add_filter("Clack", &["clck"]);
+    /// Saves to the piece's own file, or asks for one if it has none to use.
+    fn save(&mut self, ctx: &Context) {
+        if self.file.is_none() || self.sync.stuck() {
+            return self.ask_save_as(ctx);
+        }
+        note("Save");
+        self.tell = true;
+        self.touch();
+        self.save_now();
+    }
+
+    fn ask_save_as(&mut self, ctx: &Context) {
+        let mut ask = rfd::FileDialog::new().add_filter("Clack", &["clck"]);
+        if let Some(dir) = self.file.as_ref().and_then(|p| p.parent()).filter(|d| d.is_dir()) {
+            ask = ask.set_directory(dir);
+        }
         if let Some(path) = ask.set_file_name(format!("{}.clck", self.file_title())).save_file() {
-            self.save_copy(ctx, &path);
+            self.save_as(ctx, &path);
         }
     }
 
-    fn ask_open_copy(&mut self, ctx: &Context) {
+    fn ask_open_file(&mut self, ctx: &Context) {
         if let Some(path) = rfd::FileDialog::new().add_filter("Clack", &["clck", "clack"]).pick_file() {
-            self.open_copy(ctx, &path);
+            self.open_file(ctx, &path);
         }
     }
 
@@ -742,11 +848,13 @@ impl App {
         if hit(cmd, Key::N) {
             self.new_piece(&ctx);
         }
-        if hit(cmd, Key::S) {
-            self.ask_save_copy(&ctx);
+        if hit(shift, Key::S) {
+            self.ask_save_as(&ctx);
+        } else if hit(cmd, Key::S) {
+            self.save(&ctx);
         }
         if hit(cmd, Key::O) {
-            self.ask_open_copy(&ctx);
+            self.ask_open_file(&ctx);
         }
         // Escape has already taken the keyboard from the search box by now. An
         // open card gets it first.
@@ -796,8 +904,11 @@ impl App {
         let bar = ui.max_rect();
         ui.horizontal_centered(|ui| {
             let shown: String = self.doc.title.chars().take(28).collect();
-            let menu = ui.menu_button(shown, |ui| self.piece_menu(ui));
-            if menu.response.clicked() {
+            // Clicks inside are for typing the title. Buttons close it themselves.
+            let stay =
+                egui::containers::menu::MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+            let menu = egui::containers::menu::MenuButton::new(shown).config(stay);
+            if menu.ui(ui, |ui| self.piece_menu(ui)).0.clicked() {
                 self.pieces = self.store.list();
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -864,22 +975,53 @@ impl App {
         let ctx = ui.ctx().clone();
         ui.set_width(260.0);
         ui.label(egui::RichText::new("Title").small().color(self.theme.muted));
-        if ui.add(egui::TextEdit::singleline(&mut self.doc.title).desired_width(f32::INFINITY)).changed() {
+        let edge = egui::Frame::new()
+            .fill(self.theme.bg)
+            .stroke(Stroke::new(1.0, self.theme.outline))
+            .corner_radius(5.0)
+            .inner_margin(egui::Margin::symmetric(8, 5));
+        let title = egui::TextEdit::singleline(&mut self.doc.title).desired_width(f32::INFINITY).frame(edge);
+        let title = ui.add(title);
+        if title.changed() {
             self.touch();
         }
+        if title.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+            ui.close();
+        }
+        let (k, shifted) =
+            (|k| keys(&ctx, Modifiers::COMMAND, k), keys(&ctx, Modifiers::COMMAND | Modifiers::SHIFT, Key::S));
+        let where_to = match &self.file {
+            Some(_) if self.sync.stuck() => format!("Not saving to {}", self.file_name()),
+            Some(_) => format!("Saves to {}", self.file_name()),
+            None => "Kept in Clack. Save it to make it a file.".into(),
+        };
+        let line = ui.label(egui::RichText::new(where_to).small().color(self.theme.muted));
+        if let Some(path) = &self.file {
+            line.on_hover_text(path.display().to_string());
+        }
         ui.add_space(4.0);
-        if ui.button("New piece").clicked() {
+        if ui.add(egui::Button::new("New piece").shortcut_text(k(Key::N))).clicked() {
             self.new_piece(&ctx);
             ui.close();
         }
-        if ui.button("Open a file…").on_hover_text("Add a .clck file to your writing").clicked() {
+        if ui.add(egui::Button::new("Open a file…").shortcut_text(k(Key::O))).clicked() {
             ui.close();
-            self.ask_open_copy(&ctx);
+            self.ask_open_file(&ctx);
         }
+        let save = if self.file.is_some() && !self.sync.stuck() { "Save" } else { "Save…" };
         let about = "One .clck file with everything: cards, links, marks and the shelf";
-        if ui.button("Save a copy…").on_hover_text(about).clicked() {
+        if ui.add(egui::Button::new(save).shortcut_text(k(Key::S))).on_hover_text(about).clicked() {
             ui.close();
-            self.ask_save_copy(&ctx);
+            self.save(&ctx);
+        }
+        if self.file.is_some()
+            && ui
+                .add(egui::Button::new("Save as…").shortcut_text(shifted))
+                .on_hover_text("Carry on in a new file, and leave this one as it is")
+                .clicked()
+        {
+            ui.close();
+            self.ask_save_as(&ctx);
         }
         ui.separator();
         if ui.button("Copy all text").clicked() {
@@ -919,8 +1061,12 @@ impl App {
             ui.close();
         }
         if ui
-            .button("Delete this piece")
-            .on_hover_text("The file moves to a \"deleted\" folder beside your writing.")
+            .button(if self.file.is_some() { "Take off this list" } else { "Delete this piece" })
+            .on_hover_text(if self.file.is_some() {
+                "The file you saved stays where it is."
+            } else {
+                "It moves to a \"deleted\" folder beside your writing."
+            })
             .clicked()
         {
             self.save_now();
@@ -1188,7 +1334,7 @@ impl App {
                 ("Move around", "Right-drag, or scroll".into()),
                 ("Find, next, previous", format!("{}, ↩, ⇧↩", c(Key::F))),
                 ("Next thing to fix", c(Key::J)),
-                ("Save a copy, open a file", format!("{}, {}", c(Key::S), c(Key::O))),
+                ("Save, open a file", format!("{}, {}", c(Key::S), c(Key::O))),
                 ("Tidy, show all", format!("{}, {}", c(Key::L), c(Key::Num9))),
                 ("In a paragraph: highlight", "Drag, or double-click".into()),
                 ("In a paragraph: keep, rework, cut, clear", "1, 2, 3, 0".into()),

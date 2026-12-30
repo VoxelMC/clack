@@ -322,13 +322,13 @@ fn a_piece_saves_to_a_file_and_opens_again() {
     h.get_by_label("Remove paragraph 2").click();
     settle(&mut h);
     let ctx = h.ctx.clone();
-    h.state_mut().save_copy(&ctx, &file);
+    h.state_mut().save_as(&ctx, &file);
     let saved = h.state().doc.clone();
     let bytes = std::fs::read(&file).unwrap();
     // It opens on another computer, as a piece of its own.
     let (mut other, _) = with(Doc::new("Mine"));
     let ctx = other.ctx.clone();
-    other.state_mut().open_copy(&ctx, &file);
+    other.state_mut().open_file(&ctx, &file);
     settle(&mut other);
     assert_eq!(other.state().doc, saved);
     assert_eq!((saved.clicked.len(), saved.shelf.len()), (5, 2));
@@ -338,7 +338,7 @@ fn a_piece_saves_to_a_file_and_opens_again() {
     // Something else entirely changes nothing.
     std::fs::write(dir.join("bad.clck"), "{ nope").unwrap();
     let ctx = h.ctx.clone();
-    h.state_mut().open_copy(&ctx, &dir.join("bad.clck"));
+    h.state_mut().open_file(&ctx, &dir.join("bad.clck"));
     h.run_steps(3);
     h.get_by_label("That isn't a Clack file, or it's damaged");
     assert_eq!((h.state().doc.clone(), store.list().len()), (saved, 1));
@@ -897,4 +897,100 @@ fn a_hand_shows_what_can_be_moved() {
     let text = h.state().sentence_rects[&6];
     assert_eq!(at(&mut h, text.center()), Text);
     assert_eq!(at(&mut h, text.left_top() - vec2(8.0, 8.0)), Grab);
+}
+
+#[test]
+fn the_title_can_be_typed() {
+    let (mut h, _) = with(fan());
+    settle(&mut h);
+    // With a card picked, so keys that go astray would show.
+    let card = h.state().canvas.card_rect(&h.state().doc, 1).center();
+    click(&mut h, card);
+    key(&mut h, Modifiers::NONE, Key::Escape);
+    let nodes = h.state().doc.nodes.clone();
+    h.get_by_label("City essay").click();
+    settle(&mut h);
+    let field = h.get_by_role(egui::Role::TextInput).rect().center();
+    click(&mut h, field);
+    settle(&mut h);
+    h.get_by_label_contains("New piece");
+    key(&mut h, Modifiers::COMMAND, Key::A);
+    key(&mut h, Modifiers::NONE, Key::Backspace);
+    typed(&mut h, "Night");
+    typed(&mut h, " shift");
+    assert_eq!(h.state().doc.title, "Night shift");
+    assert_eq!(h.state().doc.nodes, nodes);
+    shot(&mut h, "title");
+    // Return is done with it, and so is a click anywhere else.
+    key(&mut h, Modifiers::NONE, Key::Enter);
+    settle(&mut h);
+    assert!(h.query_by_label_contains("New piece").is_none());
+    h.get_by_label("Night shift").click();
+    settle(&mut h);
+    click(&mut h, pos2(600.0, 700.0));
+    settle(&mut h);
+    assert!(h.query_by_label_contains("New piece").is_none());
+}
+
+#[test]
+fn a_file_is_worked_in_like_a_project() {
+    let dir = folder();
+    std::fs::create_dir_all(&dir).unwrap();
+    let (file, moved) = (dir.join("Night.clck"), dir.join("Moved.clck"));
+    let read = |p: &PathBuf| serde_json::from_slice::<Doc>(&std::fs::read(p).unwrap()).unwrap();
+    // Long enough to save by itself, on its own thread.
+    let wait = |h: &mut Harness<'_, App>| {
+        h.run_steps(60);
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        h.run_steps(3);
+    };
+    let write = |h: &mut Harness<'_, App>, s: &str| {
+        let card = h.state().canvas.card_rect(&h.state().doc, 1).center();
+        click(h, card);
+        key(h, Modifiers::COMMAND, Key::End);
+        typed(h, s);
+    };
+    let mut d = Doc::new("Untitled");
+    d.add("One.", [0.0, 0.0], 0);
+    let (mut h, store) = with(d);
+    settle(&mut h);
+    let ctx = h.ctx.clone();
+    h.state_mut().save_as(&ctx, &file);
+    h.run_steps(3);
+    assert_eq!(h.state().doc.title, "Night");
+    // It saves by itself, and at once with the keys, without closing the card.
+    write(&mut h, " Two.");
+    wait(&mut h);
+    assert_eq!(read(&file).nodes[&1].text, "One. Two.");
+    typed(&mut h, " Three.");
+    key(&mut h, Modifiers::COMMAND, Key::S);
+    wait(&mut h);
+    h.get_by_label("Saved Night.clck");
+    assert!(h.state().canvas.is_editing());
+    assert_eq!(read(&file), h.state().doc);
+    key(&mut h, Modifiers::NONE, Key::Escape);
+    h.get_by_label("Night").click();
+    settle(&mut h);
+    h.get_by_label("Saves to Night.clck");
+    shot(&mut h, "file-menu");
+    click(&mut h, pos2(600.0, 700.0));
+    // Opening it again is the same piece, and so is starting Clack again.
+    h.state_mut().open_file(&ctx, &file);
+    settle(&mut h);
+    assert_eq!(store.list().len(), 1);
+    drop(h);
+    let mut h = open(&store);
+    settle(&mut h);
+    write(&mut h, " Four.");
+    wait(&mut h);
+    assert_eq!(read(&file).nodes[&1].text, "One. Two. Three. Four.");
+    // Moved away, it isn't made again, and the work is kept.
+    std::fs::rename(&file, &moved).unwrap();
+    typed(&mut h, " Five.");
+    wait(&mut h);
+    h.get_by_label_contains("Night.clck has moved or been deleted");
+    shot(&mut h, "file-moved");
+    assert!(!file.exists());
+    assert!(store.list().len() == 1 && store.load("a").unwrap().nodes[&1].text.ends_with("Five."));
+    assert!(read(&moved).nodes[&1].text.ends_with("Four."));
 }
