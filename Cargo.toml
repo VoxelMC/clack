@@ -1,0 +1,38 @@
+[package]
+name = "clack"
+version = "0.1.0"
+edition = "2024"
+description = "Write in sentences. Click them together, clack them apart."
+
+[dependencies]
+eframe = "0.38"
+egui = "0.38"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rodio = { version = "0.23", default-features = false, features = ["playback"] }
+fontdb = "0.24"
+rfd = "0.18"
+directories = "6"
+
+[dev-dependencies]
+egui_kittest = { version = "0.38", features = ["wgpu", "eframe", "snapshot"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+# Names stay in, so that crash files can say where things went wrong.
+strip = "debuginfo"
+
+# Debug builds draw the whole window every frame; unoptimised that is painful.
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 2
+debug = false
+
+# The menu bar at the top of a Mac's screen.
+[target.'cfg(target_os = "macos")'.dependencies]
+muda = { version = "0.22", default-features = false }
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["NSApplication", "NSResponder"] }
