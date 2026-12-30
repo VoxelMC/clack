@@ -1164,10 +1164,13 @@ fn whole(app: &mut App, ctx: &Context, root: Id, what: Para) {
                 n.highlights.clear();
             }
         }
-        Para::Tidy => app.rearrange(ctx, |doc| {
-            doc.tidy_group(g, &height);
-            g.nodes.clone()
-        }),
+        Para::Tidy => {
+            app.rearrange(ctx, |doc| {
+                doc.tidy_group(g, &height);
+                g.nodes.clone()
+            });
+            app.play(Sound::File);
+        }
         Para::Unlink => {
             app.rearrange(ctx, |doc| {
                 doc.unlink_all(g);

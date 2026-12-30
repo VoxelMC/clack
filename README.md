@@ -76,7 +76,7 @@ Without them, builds still work but macOS warns about them.
 | `src/review.rs` | Clicked paragraphs: versions, marks, highlights |
 | `src/app.rs` | Window, panels, shortcuts, undo, saving |
 | `src/theme.rs` | Colours and grain |
-| `src/audio.rs` | The click and clack sounds, made in code |
+| `src/audio.rs` | The click, clack and filing sounds, made in code |
 | `src/fonts.rs`, `src/store.rs` | System fonts, files |
 | `src/crash.rs` | Crash files |
 

@@ -1,4 +1,4 @@
-//! The click and the clack. Both are synthesised, so there are no sound files.
+//! The click, the clack and the rest. All are synthesised, so there are no sound files.
 
 use rodio::buffer::SamplesBuffer;
 use rodio::{DeviceSinkBuilder, MixerDeviceSink};
@@ -12,6 +12,8 @@ pub enum Sound {
     Clack,
     /// Two sentences linking up.
     Tick,
+    /// Tidying: a few sheets filed away, then tapped level.
+    File,
 }
 
 const RATE: u32 = 48_000;
@@ -60,6 +62,35 @@ fn open(broken: &Arc<AtomicBool>) -> Option<MixerDeviceSink> {
     Some(out)
 }
 
+/// The next bit of noise, from -1 to 1.
+fn hiss(seed: &mut u32) -> f32 {
+    *seed ^= *seed << 13;
+    *seed ^= *seed >> 17;
+    *seed ^= *seed << 5;
+    *seed as f32 / u32::MAX as f32 * 2.0 - 1.0
+}
+
+/// One sheet of paper sliding past: a breath of noise that rises in pitch, and
+/// flutters, since paper never slides evenly.
+fn swish(out: &mut [f32], at: f32, secs: f32, gain: f32, hz: (f32, f32), mut seed: u32) {
+    let (start, len) = ((at * RATE as f32) as usize, (secs * RATE as f32) as usize);
+    let (mut low, mut band, mut flutter, mut aim) = (0.0, 0.0, 0.5, 0.5);
+    for (i, s) in out.iter_mut().skip(start).take(len).enumerate() {
+        let t = i as f32 / len as f32;
+        if i % 120 == 0 {
+            aim = 0.65 + 0.35 * hiss(&mut seed);
+        }
+        flutter += (aim - flutter) * 0.02;
+        // Only the noise around one pitch gets through.
+        let f = 2.0 * (std::f32::consts::PI * (hz.0 + (hz.1 - hz.0) * t) / RATE as f32).sin();
+        low += f * band;
+        band += f * (hiss(&mut seed) - low - 0.9 * band);
+        // Quick to start, slower to go.
+        let swell = (t / 0.25).min(1.0) * (1.0 - t).powi(2);
+        *s += band * swell * flutter * gain;
+    }
+}
+
 /// One knock: a burst of noise plus a few ringing tones that die away.
 fn knock(out: &mut [f32], at: f32, gain: f32, tones: &[(f32, f32, f32)], noise: f32, noise_decay: f32) {
     let start = (at * RATE as f32) as usize;
@@ -67,10 +98,7 @@ fn knock(out: &mut [f32], at: f32, gain: f32, tones: &[(f32, f32, f32)], noise: 
     let mut low = 0.0;
     for (i, s) in out.iter_mut().skip(start).enumerate() {
         let t = i as f32 / RATE as f32;
-        seed ^= seed << 13;
-        seed ^= seed >> 17;
-        seed ^= seed << 5;
-        let n = seed as f32 / u32::MAX as f32 * 2.0 - 1.0;
+        let n = hiss(&mut seed);
         low += (n - low) * 0.45;
         let ring: f32 = tones
             .iter()
@@ -86,6 +114,7 @@ pub fn samples(sound: Sound) -> Vec<f32> {
         Sound::Click => 0.09,
         Sound::Clack => 0.17,
         Sound::Tick => 0.04,
+        Sound::File => 0.42,
     };
     let mut out = vec![0.0; (secs * RATE as f32) as usize];
     match sound {
@@ -107,6 +136,17 @@ pub fn samples(sound: Sound) -> Vec<f32> {
             knock(&mut out, 0.046, 0.26, &[(980.0, 0.7, 0.014), (1650.0, 0.4, 0.009)], 0.7, 0.004);
         }
         Sound::Tick => knock(&mut out, 0.0, 0.22, &[(3100.0, 0.6, 0.004), (1700.0, 0.4, 0.005)], 0.5, 0.0015),
+        // Sheets going in one after another, in time with the cards gliding,
+        // then the stack knocked level.
+        Sound::File => {
+            for (i, at) in [0.0, 0.065, 0.125, 0.18].into_iter().enumerate() {
+                let up = i as f32 * 260.0;
+                let gain = 0.62 + 0.06 * i as f32;
+                swish(&mut out, at, 0.105, gain, (1700.0 + up, 3900.0 + up), 0x2545_F491 + i as u32 * 7919);
+            }
+            knock(&mut out, 0.29, 0.34, &[(210.0, 0.7, 0.020), (390.0, 0.4, 0.012)], 1.0, 0.007);
+            knock(&mut out, 0.345, 0.17, &[(240.0, 0.7, 0.016), (430.0, 0.4, 0.010)], 1.0, 0.005);
+        }
     }
     let n = out.len();
     for (i, s) in out.iter_mut().enumerate() {
@@ -127,12 +167,17 @@ mod tests {
             let loud = &s[..s.len() / 3];
             loud.windows(2).filter(|w| w[0] * w[1] < 0.0).count() as f32 / loud.len() as f32
         };
-        for s in [Sound::Click, Sound::Clack, Sound::Tick] {
+        for s in [Sound::Click, Sound::Clack, Sound::Tick, Sound::File] {
             let x = samples(s);
             let peak = x.iter().fold(0.0f32, |a, b| a.max(b.abs()));
             assert!((0.05..1.0).contains(&peak), "{s:?} {peak}");
             assert!(x.last().unwrap().abs() < 0.01 && x[0].abs() < 0.01);
         }
+        // Soft paper: no louder than a clack, and still going when that is over.
+        let loud = |s: &[f32]| s.iter().fold(0.0f32, |a, b| a.max(b.abs()));
+        let file = samples(Sound::File);
+        assert!(loud(&file) <= loud(&samples(Sound::Clack)));
+        assert!(loud(&file[RATE as usize / 4..]) > 0.05);
         assert!(pitch(&samples(Sound::Click)) > 1.3 * pitch(&samples(Sound::Clack)));
     }
 }

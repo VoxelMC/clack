@@ -928,6 +928,10 @@ impl App {
             self.touch();
         }
 
+        let apart = |id: &Id| (from[id][0] - to[id][0]).abs().max((from[id][1] - to[id][1]).abs());
+        if self.doc.nodes.keys().any(|id| apart(id) > 0.01) {
+            self.play(Sound::File);
+        }
         self.flights.clear();
         self.now = ctx.input(|i| i.time);
         if self.settings.motion {
