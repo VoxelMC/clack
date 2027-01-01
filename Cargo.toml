@@ -1,6 +1,6 @@
 [package]
 name = "clack"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "Write in sentences. Click them together, clack them apart."
 
@@ -14,6 +14,8 @@ fontdb = "0.24"
 rfd = "0.18"
 directories = "6"
 sha2 = "0.10"
+spellbook = "0.4"
+sys-locale = "0.3"
 
 [dev-dependencies]
 egui_kittest = { version = "0.38", features = ["wgpu", "eframe", "snapshot"] }

@@ -23,6 +23,10 @@ Cards and paragraphs share one width, which you set in **Look** in `ch`: how man
 
 Drag on empty canvas to select several cards, holding Shift to add to what's selected. Drag with the right button to move around, and turn the mouse wheel to zoom in on the pointer. On a trackpad, two fingers move around and a pinch zooms. ⇧ with the wheel moves sideways. ⌘C copies the card or sentence you clicked, or the whole of a clicked paragraph. **Find** (⌘F) lights up every match, in cards and paragraphs alike. ↩ goes to the next one and ⇧↩ to the one before. All the shortcuts are under **Keys**.
 
+### Spelling
+
+Misspelled words get a wavy red line, in cards and in clicked paragraphs. Right-click one for suggestions, or to add it to your dictionary. The word you're typing is left alone until you move on. Choose American, Canadian or British English in **Look**, or turn it off. Clack starts with the one your computer is set to. The dictionaries are part of Clack, so this works offline and nothing you write is sent anywhere.
+
 ## Install
 
 Download the file for your computer from the [latest release](https://github.com/VoxelMC/clack/releases/latest).
@@ -45,7 +49,7 @@ Everything you write stays on your computer and saves as you type. Each piece is
 - Windows: `%APPDATA%\VoxelMC\Clack\data\writing`
 - Linux: `~/.local/share/clack/writing`
 
-Deleted pieces move to a `deleted` folder beside it.
+Deleted pieces move to a `deleted` folder beside it. Words you add to the dictionary are in `words.txt` there too, one on each line.
 
 Clack keeps everything you write by itself. To have a piece as a file of your own, press ⌘S and choose where. You get one `.clck` file with everything in it: cards, links, marks and the Shelf. From then on, changes save to that file by themselves, and ⌘S saves right away without asking. **Open a file…** (⌘O) opens one to work in, and changes go back to it. **Save as…** (⇧⌘S) carries on in a new file and leaves the old one as it was.
 
@@ -90,6 +94,7 @@ Without them, builds still work but macOS warns about them.
 | `src/audio.rs` | The click, the clack and the smaller sounds, made in code |
 | `src/fonts.rs`, `src/store.rs` | System fonts, files |
 | `src/crash.rs` | Crash files |
+| `src/spell.rs` | Spelling |
 | `src/update.rs` | Finding and fetching newer versions |
 
-Lora is included under the SIL Open Font License (`assets/Lora-OFL.txt`), and so are the key signs, which are a small cut of Inter (`assets/Keys-OFL.txt`).
+Lora is included under the SIL Open Font License (`assets/Lora-OFL.txt`), and so are the key signs, which are a small cut of Inter (`assets/Keys-OFL.txt`). The English dictionaries come from SCOWL (`assets/words/LICENSE.txt`).

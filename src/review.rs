@@ -282,12 +282,26 @@ fn block(app: &mut App, ui: &mut Ui, b: &Block, sheet: &Sheet, rects: &mut HashM
     let resp = ui
         .interact(text, egui::Id::unique(("text", &b.path)), Sense::click_and_drag())
         .on_hover_cursor(CursorIcon::Text);
-    resp.context_menu(|ui| crate::canvas::paragraph_menu(app, ui, sheet.root));
+    if resp.secondary_clicked() {
+        app.forget_word();
+        let c = resp.interact_pointer_pos().map(|q| b.galley.cursor_from_pos(q - b.at).index.0);
+        if let Some((c, s)) = c.and_then(|c| Some((c, b.segs.iter().find(|s| s.chars.start <= c && c <= s.chars.end)?)))
+        {
+            app.point_at_word(s.id, c - s.chars.start);
+        }
+    }
+    resp.context_menu(|ui| {
+        app.spelling_menu(ui);
+        crate::canvas::paragraph_menu(app, ui, sheet.root);
+    });
     let whole: String = b.galley.job.text.clone();
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, whole.clone()));
     let mut p = ui.painter().clone();
     p.multiply_opacity(if ticked { 1.0 } else { 0.45 });
     p.galley(b.at, b.galley.clone(), th.text);
+    for s in &b.segs {
+        app.paint_spelling(&p, b.at, &b.galley, s.id, s.chars.start, None);
+    }
 
     let char_at = |q: Pos2| b.galley.cursor_from_pos(q - b.at).index.0;
     if resp.drag_started_by(PointerButton::Primary)
