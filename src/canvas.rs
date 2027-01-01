@@ -193,6 +193,15 @@ impl State {
 
     /// Leaves the open card. With nothing in it, it goes away, unless it was
     /// linked by hand. Never call this while cards are being drawn: set `leave`.
+    /// Goes on writing in the open card, if it's this one, after its text was
+    /// changed from outside.
+    pub fn back_to(&mut self, id: Id, at: usize) {
+        if self.editing == Some(id) {
+            self.focus = Some((id, Some(at)));
+            self.untouched = true;
+        }
+    }
+
     pub fn stop_editing(&mut self, doc: &mut Doc) {
         self.leave = false;
         if let Some(id) = self.editing.take()
@@ -1276,39 +1285,29 @@ fn cards(app: &mut App, ui: &mut Ui, sheets: &[Sheet]) {
                 Act::Edit(id, at)
             });
         }
-        resp.context_menu(|ui| {
-            ui.set_min_width(170.0);
-            if let Some(i) = swatches(ui, &th, Some(node.color % HUES)) {
-                act = Some(Act::Color(id, i));
-                ui.close();
-            }
-            let mut item = |ui: &mut Ui, on: bool, text: &str, a: Act| {
-                if on && ui.button(text).clicked() {
-                    act = Some(a);
-                    ui.close();
-                }
-            };
-            item(ui, true, "Add the next sentence", Act::Next(id));
-            item(ui, true, "Try it another way", Act::Variant(id));
-            item(ui, node.mark != Mark::None || !node.highlights.is_empty(), "Clear its marks", Act::Done(id));
-            let alone = app.doc.parents(id).is_empty() && app.doc.children(id).is_empty();
-            item(
-                ui,
-                alone,
-                if node.solo { "Leave out of the text" } else { "Use as its own paragraph" },
-                Act::Solo(id),
-            );
-            item(ui, true, "Move to the shelf", Act::Delete(id));
-        });
+        let word_at = |p: Pos2| gal.cursor_from_pos(p - inner.min).index.0;
+        if resp.secondary_clicked()
+            && let Some(p) = resp.interact_pointer_pos()
+        {
+            app.point_at_word(id, word_at(p));
+        }
+        resp.context_menu(|ui| act = card_menu(app, ui, id).or(act.take()));
 
         let mut p = ui.painter().clone();
         p.set_opacity((0.25 + t * 1.5).min(1.0));
         let selected = app.canvas.selected.contains(&id) || target == Some(id);
         app.paint_card(&p, r, th.card(node.color), z, selected, barred.contains(&id));
         if app.canvas.editing == Some(id) {
-            editor(app, ui, id, inner);
+            let resp = editor(app, ui, id, inner);
+            if resp.secondary_clicked()
+                && let Some(p) = resp.interact_pointer_pos()
+            {
+                app.point_at_word(id, word_at(p));
+            }
+            resp.context_menu(|ui| act = card_menu(app, ui, id).or(act.take()));
         } else {
-            p.galley(inner.min, gal, th.text);
+            p.galley(inner.min, gal.clone(), th.text);
+            app.paint_spelling(&p, inner.min, &gal, id, 0, None);
         }
 
         // What review said about this sentence. Clicking it off means done.
@@ -1392,6 +1391,30 @@ fn cards(app: &mut App, ui: &mut Ui, sheets: &[Sheet]) {
     if let Some(a) = act {
         perform(app, ui, a, target);
     }
+}
+
+fn card_menu(app: &mut App, ui: &mut Ui, id: Id) -> Option<Act> {
+    let node = app.doc.nodes.get(&id)?.clone();
+    ui.set_min_width(170.0);
+    app.spelling_menu(ui);
+    let mut act = swatches(ui, &app.theme, Some(node.color % HUES)).map(|i| Act::Color(id, i));
+    let marked = node.mark != Mark::None || !node.highlights.is_empty();
+    let alone = app.doc.parents(id).is_empty() && app.doc.children(id).is_empty();
+    for (on, text, what) in [
+        (true, "Add the next sentence", Act::Next(id)),
+        (true, "Try it another way", Act::Variant(id)),
+        (marked, "Clear its marks", Act::Done(id)),
+        (alone, if node.solo { "Leave out of the text" } else { "Use as its own paragraph" }, Act::Solo(id)),
+        (true, "Move to the shelf", Act::Delete(id)),
+    ] {
+        if on && ui.button(text).clicked() {
+            act = Some(what);
+        }
+    }
+    if act.is_some() {
+        ui.close();
+    }
+    act
 }
 
 fn perform(app: &mut App, ui: &Ui, act: Act, target: Option<Id>) {
@@ -1496,7 +1519,7 @@ fn edit_id(id: Id) -> egui::Id {
     egui::Id::unique(("sentence", id))
 }
 
-fn editor(app: &mut App, ui: &mut Ui, id: Id, at: Rect) {
+fn editor(app: &mut App, ui: &mut Ui, id: Id, at: Rect) -> egui::Response {
     let eid = edit_id(id);
     let before = app.doc.nodes[&id].clone();
     let mut text = before.text.clone();
@@ -1535,6 +1558,8 @@ fn editor(app: &mut App, ui: &mut Ui, id: Id, at: Rect) {
         .hint_text(hint)
         .layouter(&mut layouter)
         .show(&mut child);
+    let typing = out.cursor_range.and_then(|c| c.single()).map(|c| c.index.0);
+    app.paint_spelling(ui.painter(), out.galley_pos, &out.galley, id, 0, typing);
     if out.response.response.changed() && text != before.text {
         if std::mem::take(&mut app.canvas.untouched) {
             app.checkpoint();
@@ -1543,6 +1568,7 @@ fn editor(app: &mut App, ui: &mut Ui, id: Id, at: Rect) {
         app.canvas.reveal = Some(id);
         app.touch();
     }
+    out.response.response
 }
 
 fn cursor(ui: &Ui, id: Id) -> Option<std::ops::Range<usize>> {

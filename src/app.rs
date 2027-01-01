@@ -6,6 +6,7 @@ use crate::crash::{self, note};
 use crate::fonts::{self, Fonts};
 use crate::menu::Do;
 use crate::model::{Doc, Group, Id, Mark, Node};
+use crate::spell::{self, English, Speller};
 use crate::store::{SIZES, Settings, Store, Sync};
 use crate::theme::{self, Theme, alpha};
 use crate::update::{self, Status, Updates};
@@ -60,6 +61,9 @@ pub struct App {
     tell: bool,
     toast: Option<Toast>,
     pub updates: Updates,
+    pub speller: Speller,
+    /// The word last right-clicked, and its sentence.
+    spelled: Option<(Id, spell::Found)>,
     show_shelf: bool,
     show_look: bool,
     show_help: bool,
@@ -101,12 +105,14 @@ enum Offer {
     Undo,
     Restart,
     Download,
+    /// Take the last added word out of the dictionary.
+    Forget,
 }
 
 impl Offer {
     fn name(self) -> &'static str {
         match self {
-            Self::Undo => "Undo",
+            Self::Undo | Self::Forget => "Undo",
             Self::Restart => "Restart now",
             Self::Download => "Download",
         }
@@ -242,6 +248,8 @@ impl App {
             settings_dirty: false,
             toast: None,
             updates: Updates::default(),
+            speller: Speller::new(&store),
+            spelled: None,
             show_shelf: false,
             show_look: false,
             show_help: false,
@@ -627,6 +635,93 @@ impl App {
                 look.color = if *current { t.on_accent() } else { t.text };
             }
             job.append(&n.text[at(w[0])..at(w[1])], 0.0, look);
+        }
+    }
+
+    // ---- spelling -----------------------------------------------------------
+
+    /// Draws a wavy line under each misspelled word of a sentence, which starts
+    /// at character `from` of what is drawn. Leaves out the word that ends at
+    /// `typing`, since it may not be finished.
+    pub fn paint_spelling(
+        &self,
+        p: &egui::Painter,
+        at: egui::Pos2,
+        g: &egui::Galley,
+        id: Id,
+        from: usize,
+        typing: Option<usize>,
+    ) {
+        let Some(n) = self.doc.nodes.get(&id).filter(|n| n.mark != Mark::Cut) else { return };
+        let z = self.canvas.zoom;
+        if z < 0.45 {
+            return;
+        }
+        for w in self.speller.wrong(&n.text).iter().filter(|w| typing != Some(w.end)) {
+            wavy(p, at, g, w.start + from..w.end + from, Stroke::new((1.3 * z).max(1.0), self.theme.red), z);
+        }
+    }
+
+    /// Remembers the word that was right-clicked, for the menu that opens.
+    pub fn point_at_word(&mut self, id: Id, char: usize) {
+        let text = self.doc.nodes.get(&id).map_or("", |n| &n.text);
+        self.spelled = self.speller.at(text, char).map(|f| (id, f));
+    }
+
+    pub fn forget_word(&mut self) {
+        self.spelled = None;
+    }
+
+    /// The top of the menu, for a word that was right-clicked.
+    pub fn spelling_menu(&mut self, ui: &mut Ui) {
+        let Some((id, f)) = self.spelled.clone() else { return };
+        let ctx = ui.ctx().clone();
+        if f.own {
+            if ui.button(format!("Take “{}” out of your dictionary", f.word)).clicked() {
+                self.set_own_word(&ctx, &f.word, false);
+                ui.close();
+            }
+            ui.separator();
+            return;
+        }
+        for idea in &f.ideas {
+            if ui.button(egui::RichText::new(idea).strong()).clicked() {
+                self.respell(id, &f, idea);
+                ui.close();
+            }
+        }
+        if f.ideas.is_empty() {
+            ui.label(egui::RichText::new("No suggestions").color(self.theme.muted));
+        }
+        if ui.button(format!("Add “{}” to your dictionary", f.word)).clicked() {
+            self.set_own_word(&ctx, &f.word, true);
+            ui.close();
+        }
+        ui.separator();
+    }
+
+    fn respell(&mut self, id: Id, f: &spell::Found, to: &str) {
+        // The sentence may have changed while the menu was open.
+        let Some(n) = self.doc.nodes.get(&id) else { return };
+        if self.speller.at(&n.text, f.chars.start).is_none_or(|now| now.chars != f.chars || now.word != f.word) {
+            return;
+        }
+        note("Respell");
+        let at = |c| crate::model::byte_at(&n.text, c);
+        let text = format!("{}{to}{}", &n.text[..at(f.chars.start)], &n.text[at(f.chars.end)..]);
+        self.checkpoint();
+        self.doc.nodes.get_mut(&id).unwrap().set_text(text);
+        self.canvas.back_to(id, f.chars.start + to.chars().count());
+    }
+
+    fn set_own_word(&mut self, ctx: &Context, word: &str, add: bool) {
+        match self.speller.set_own(&self.store, word, add) {
+            Err(e) => self.say(ctx, format!("Couldn't save your dictionary: {e}"), false),
+            Ok(()) if add => {
+                self.say(ctx, format!("Added “{word}”"), true);
+                self.toast.as_mut().unwrap().offer = Some(Offer::Forget);
+            }
+            Ok(()) => self.say(ctx, format!("“{word}” is out of your dictionary"), false),
         }
     }
 
@@ -1017,6 +1112,11 @@ impl App {
     fn take_offer(&mut self, ctx: &Context, offer: Offer) {
         match offer {
             Offer::Undo => self.step_history(true),
+            Offer::Forget => {
+                if let Some((_, f)) = self.spelled.clone() {
+                    self.set_own_word(ctx, &f.word, false);
+                }
+            }
             Offer::Restart => {
                 if let Some(Status::Ready(_, app)) = &self.updates.found {
                     update::restart_as(app.clone());
@@ -1379,9 +1479,10 @@ impl App {
             // Shorter lists in a short window, so that the sliders still fit.
             let tall = ctx.content_rect().height();
             ui.label("Theme");
-            egui::ScrollArea::vertical().id_salt("themes").max_height((tall - 600.0).clamp(84.0, 232.0)).show(
+            egui::ScrollArea::vertical().id_salt("themes").max_height((tall - 626.0).clamp(84.0, 232.0)).show(
                 ui,
                 |ui| {
+                    ui.spacing_mut().item_spacing.y = 3.0;
                     for t in &themes {
                         let on = t.name == self.theme.name;
                         let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::click());
@@ -1471,6 +1572,15 @@ impl App {
                     }
                     ui.end_row();
                 }
+            });
+            ui.horizontal(|ui| {
+                ui.label("Spelling").on_hover_text("Right-click an underlined word for suggestions, or to add it");
+                let now = egui::ComboBox::from_id_salt("spelling").selected_text(s.spelling.name());
+                now.show_ui(ui, |ui| {
+                    for e in English::ALL {
+                        changed |= ui.selectable_value(&mut s.spelling, e, e.name()).changed();
+                    }
+                });
             });
             changed |= ui.checkbox(&mut s.justify, "Justify paragraphs").changed();
             changed |= ui.checkbox(&mut s.motion, "Animate click, clack and tidy").changed();
@@ -1624,6 +1734,23 @@ impl App {
     }
 }
 
+/// A wavy line under some characters, on whichever lines they are.
+fn wavy(p: &egui::Painter, at: egui::Pos2, g: &egui::Galley, chars: Range<usize>, pen: Stroke, z: f32) {
+    let mut n = 0;
+    for r in &g.rows {
+        let here = chars.start.max(n)..chars.end.min(n + r.glyphs.len());
+        if here.start < here.end {
+            let (a, b) = (&r.glyphs[here.start - n], &r.glyphs[here.end - 1 - n]);
+            let from = at + r.pos.to_vec2() + vec2(a.pos.x, a.pos.y + 3.2 * z);
+            let wide = b.max_x() - a.pos.x;
+            let steps = (wide / (2.2 * z)).round().max(2.0) as usize;
+            let dot = |i| from + vec2(wide * i as f32 / steps as f32, if i % 2 == 0 { 0.9 } else { -0.9 } * z);
+            p.line((0..=steps).map(dot).collect(), pen);
+        }
+        n += r.glyphs.len() + usize::from(r.ends_with_newline);
+    }
+}
+
 /// A small window that opens under the top-right buttons.
 fn panel(ctx: &Context, th: &Theme, title: &str, open: &mut bool, width: f32, add: impl FnOnce(&mut Ui)) {
     if !*open {
@@ -1670,6 +1797,7 @@ impl eframe::App for App {
             let missing = std::mem::replace(&mut self.settings.font, fonts::DEFAULT.into());
             self.say(&ctx, format!("{missing} isn't installed here, so this is Lora"), false);
         }
+        self.speller.poll(&ctx, self.settings.spelling);
         self.fly(&ctx);
         self.menus(&ctx);
         self.shortcuts(ui);

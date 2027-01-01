@@ -7,6 +7,7 @@ pub mod layout;
 pub mod menu;
 pub mod model;
 pub mod review;
+pub mod spell;
 pub mod store;
 pub mod theme;
 pub mod update;

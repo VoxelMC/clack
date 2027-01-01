@@ -5,6 +5,7 @@
 //! change to it.
 
 use crate::model::Doc;
+use crate::spell::English;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -24,6 +25,7 @@ pub struct Settings {
     pub grain: f32,
     pub volume: f32,
     pub motion: bool,
+    pub spelling: English,
     /// Fetch newer versions of Clack by itself.
     pub updates: bool,
     pub last_doc: Option<String>,
@@ -41,6 +43,7 @@ impl Default for Settings {
             grain: 0.6,
             volume: 0.7,
             motion: true,
+            spelling: English::here(),
             updates: true,
             last_doc: None,
             window: [1240.0, 800.0],
@@ -95,6 +98,17 @@ impl Store {
 
     pub fn save_settings(&self, s: &Settings) -> io::Result<()> {
         write(&self.root.join("settings.json"), &serde_json::to_vec_pretty(s)?)
+    }
+
+    /// Words people added to the dictionary, one on each line.
+    pub fn words(&self) -> Vec<String> {
+        let text = fs::read_to_string(self.root.join("words.txt")).unwrap_or_default();
+        text.lines().map(str::trim).filter(|w| !w.is_empty()).map(Into::into).collect()
+    }
+
+    pub fn save_words<'a>(&self, words: impl Iterator<Item = &'a String>) -> io::Result<()> {
+        let text: String = words.map(|w| format!("{w}\n")).collect();
+        write(&self.root.join("words.txt"), text.as_bytes())
     }
 
     /// Every saved piece as (file name, title), most recently changed first.

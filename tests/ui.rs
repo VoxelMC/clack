@@ -1557,3 +1557,101 @@ fn a_newer_clack_is_offered_once() {
     tell(&mut h, Status::ByHand("9.0.0".into()));
     assert!(h.query_by_label("Download").is_some());
 }
+
+fn right_click(h: &mut Harness<'_, App>, pos: Pos2) {
+    h.event(Event::PointerMoved(pos));
+    h.step();
+    for pressed in [true, false] {
+        h.event(Event::PointerButton { pos, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE });
+        h.step();
+    }
+    h.run_steps(5);
+}
+
+fn spelling(h: &mut Harness<'_, App>) {
+    for _ in 0..500 {
+        if h.state().speller.ready() {
+            return h.run_steps(3);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        h.step();
+    }
+    panic!("no dictionary");
+}
+
+#[test]
+fn misspelled_words_can_be_put_right() {
+    let mut d = Doc::new("Spelling");
+    d.import("I recieve letters. Zorblax writes definately the most of them, and I keep evry one.", [0.0, 0.0], 6);
+    let n = d.nodes.get_mut(&1).unwrap();
+    n.highlight(10..17);
+    n.mark = Mark::Keep;
+    let (mut h, store) = with(d);
+    spelling(&mut h);
+    settle(&mut h);
+    h.state_mut().canvas.zoom = 1.0;
+    h.run_steps(3);
+    shot(&mut h, "spelling-cards");
+    // Just inside the start of a card's second word.
+    let word = |h: &Harness<'_, App>, id| h.state().canvas.card_rect(&h.state().doc, id).min + vec2(34.0, 24.0);
+
+    // From the menu of a closed card. Marks stay with their words.
+    let at = word(&h, 1);
+    right_click(&mut h, at);
+    shot(&mut h, "spelling-menu");
+    h.get_by_label("receive").click();
+    h.run_steps(5);
+    let n = h.state().doc.nodes[&1].clone();
+    assert_eq!((n.text.as_str(), n.mark), ("I receive letters.", Mark::Keep));
+    assert_eq!((n.highlights.len(), n.highlights[0].clone()), (1, 10..17));
+    key(&mut h, Modifiers::COMMAND, Key::Z);
+    assert_eq!(h.state().doc.nodes[&1].text, "I recieve letters.");
+
+    // While it's open, after which writing goes on from there.
+    click(&mut h, at);
+    settle(&mut h);
+    shot(&mut h, "spelling-open");
+    right_click(&mut h, at);
+    h.get_by_label("receive").click();
+    settle(&mut h);
+    typed(&mut h, "d");
+    assert_eq!(h.state().doc.nodes[&1].text, "I received letters.");
+    key(&mut h, Modifiers::NONE, Key::Escape);
+
+    // In a clicked paragraph, and into the dictionary.
+    key(&mut h, Modifiers::COMMAND, Key::Enter);
+    settle(&mut h);
+    shot(&mut h, "spelling-paragraph");
+    let r = h.state().sentence_rects[&2];
+    let text = h.state().doc.nodes[&2].text.clone();
+    let wrong = |h: &Harness<'_, App>| h.state().speller.wrong(&text).len();
+    assert_eq!(wrong(&h), 3);
+    // The name starts the sentence, mid-line or on a line of its own.
+    let places = (0..12).flat_map(|y| (0..40).map(move |x| r.min + vec2(x as f32 * 9.0, 6.0 + y as f32 * 9.0)));
+    let name = places.into_iter().find(|p| {
+        right_click(&mut h, *p);
+        let hit = h.query_by_label("Add “Zorblax” to your dictionary").is_some();
+        if !hit {
+            key(&mut h, Modifiers::NONE, Key::Escape);
+        }
+        hit
+    });
+    h.get_by_label("Add “Zorblax” to your dictionary").click();
+    h.run_steps(3);
+    assert_eq!((wrong(&h), store.words()), (2, vec!["Zorblax".to_string()]));
+    h.get_by_label("Undo").click();
+    h.run_steps(3);
+    assert_eq!((wrong(&h), store.words().len()), (3, 0));
+    assert_eq!(h.state().doc.nodes[&2].text, text);
+    right_click(&mut h, name.unwrap());
+    h.get_by_label("Add “Zorblax” to your dictionary").click();
+    settle(&mut h);
+    right_click(&mut h, name.unwrap());
+    h.get_by_label("Take “Zorblax” out of your dictionary").click();
+    h.run_steps(3);
+    assert_eq!(wrong(&h), 3);
+
+    h.state_mut().settings.spelling = clack::spell::English::Off;
+    h.run_steps(3);
+    assert!(!h.state().speller.ready() && wrong(&h) == 0);
+}
